@@ -812,8 +812,15 @@ static void RendererApply(int choice) {
         if (!strcmp(g_renderer_id[i], "vulkan")) { has_vulkan = true; break; }
       }
       if (has_vulkan) {
+#if defined(__APPLE__) && SNESRECOMP_SDL3
+        /* SDL can enumerate Vulkan even when its portability library is absent.
+         * SDL3 tries each driver in the hint until one initializes. */
+        SDL_SetHint(SDL_HINT_RENDER_DRIVER, "vulkan,metal,opengl");
+        host_report_breadcrumb("renderer request: vulkan,metal,opengl (macOS auto)");
+#else
         SDL_SetHint(SDL_HINT_RENDER_DRIVER, "vulkan");
         host_report_breadcrumb("renderer request: vulkan (default auto)");
+#endif
       } else if (g_config.mode7.enabled) {
         g_config.output_method = kOutputMethod_OpenGL;
       }
