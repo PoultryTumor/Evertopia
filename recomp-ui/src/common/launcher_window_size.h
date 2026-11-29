@@ -34,20 +34,38 @@ static void launcher_window_size_load(const char* path, int* width, int* height)
     FILE* file = path && path[0] ? fopen(path, "rb") : NULL;
     if (!file) return;
     char line[256];
-    int w = 0, h = 0;
+    int w = 0, h = 0, format_version = 0;
     while (fgets(line, sizeof(line), file)) {
+        if (!strncmp(line, "format_version=", 15)) {
+            char* end = NULL;
+            long v = strtol(line + 15, &end, 10);
+            if (end != line + 15 && v > 0) format_version = (int)v;
+        }
         if (!strncmp(line, "logical_width=", 14)) w = launcher_window_dimension(line + 14);
         if (!strncmp(line, "logical_height=", 15)) h = launcher_window_dimension(line + 15);
     }
     fclose(file);
-    if (w && h) { *width = w; *height = h; }
+    if (!w || !h) return;
+    /* Pre-resizable builds shipped with fixed window flags and accumulated
+     * 1px HiDPI truncation down around 1076x717; ignore that stale locked
+     * geometry once so upgraders land on the unclipped default layout, while
+     * preserving explicit format_version >= 2 saves (even at 1076x717). */
+    if (format_version < 2 && w >= 1070 && w <= 1082 && h >= 712 && h <= 722)
+        return;
+    *width = w;
+    *height = h;
 }
 
 static void launcher_window_size_save(const char* path, int width, int height) {
     if (!path || !path[0] || width < 200 || height < 200 || width > 16384 || height > 16384) return;
     FILE* file = fopen(path, "wb");
     if (!file) return;
-    fprintf(file, "# Launcher dimensions in logical UI units.\nlogical_width=%d\nlogical_height=%d\n", width, height);
+    fprintf(file,
+            "# Launcher dimensions in logical UI units.\n"
+            "format_version=2\n"
+            "logical_width=%d\n"
+            "logical_height=%d\n",
+            width, height);
     fclose(file);
 }
 

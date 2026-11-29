@@ -80,6 +80,12 @@ By default, custom songs loop seamlessly from end to start (and short fanfares l
 
 ## What's New
 
+### v1.1.1
+- **Launcher Dashboard Non-Scrolling Auto-Fit & Unlocked Window Resizing:**
+  - Adjusted the launcher's default and fallback geometry to `1080×850` logical UI units so both the **ROM Info / Save** card (left) and **Player / Controller / Extractors** panels (right) fit completely on boot with zero vertical scrollbars.
+  - Restored live desktop window resizing (`SDL_WINDOW_RESIZABLE`, minimum `480×400` logical UI units) across SDL3 and SDL2 backends, fixed fractional HiDPI rounding (`+0.5f`) to eliminate 1 px per-launch shrinkage, preserved non-maximized custom sizes across restarts, and automatically migrated legacy locked `~1076×717` launcher window configs (`format_version=2`).
+- **All Platforms Updated (`v1.1.1`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10101`), and Windows x64 Setup Pack.
+
 ### v1.1.0
 - **Custom Soundtrack System (`soundtracks/` — FLAC, OGG, WAV, MP3 & MSU-1 `.pcm`):**
   - Drop audio files directly into `soundtracks/` (or organize multiple packs into `soundtracks/<PackName>/` subfolders) using flexible numeric ID, hex ID (`0x15`), canonical title, or MSU-1 (`-21.pcm`) matching with automatic quality priority (`FLAC → OGG → WAV → PCM → MP3`) and seamless partial-pack fallback to original SNES audio.

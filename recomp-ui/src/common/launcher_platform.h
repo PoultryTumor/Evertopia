@@ -33,6 +33,12 @@ typedef struct LauncherPlatform {
 
     // Logical (DPI-independent) UI size — what layout & hit-testing use.
     int   logical_w, logical_h;
+    // Last non-maximized/non-fullscreen logical size, preserved when saving
+    // launcher geometry across restarts.
+    int   restored_logical_w, restored_logical_h;
+    // Counts down frames while a startup auto-maximize is settling with the WM,
+    // so intermediate pre-maximize ConfigureNotify sizes don't overwrite saved geometry.
+    int   pending_auto_max;
     // Physical framebuffer size in pixels — what glViewport uses.
     int   pixel_w, pixel_h;
     // Content scale from SDL (1.0, 1.25, 1.5, 1.75, 2.0, ...). Backends multiply

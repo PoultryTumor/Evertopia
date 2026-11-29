@@ -38,7 +38,7 @@ static void fit_initial_window_to_display(int* width, int* height) {
     if (!have_bounds || usable.w <= 0 || usable.h <= 0) return;
 
     // Leave room for desktop panels/title bars. Normal desktop sizes keep the
-    // default 1100x880 window; only cramped displays get a smaller launch size.
+    // default 1080x850 window; only cramped displays get a smaller launch size.
     const int margin = 64;
     int max_w = usable.w - margin;
     int max_h = usable.h - margin;
@@ -99,6 +99,20 @@ static void place_window(SDL_Window* window, const SDL_Rect* usable, int w, int 
 // the work area is then pushed up by half the taskbar's height and its title bar
 // leaves the top of the screen, with no grabbable edges either because it
 // already spans the work area.
+#if !defined(__ANDROID__)
+static void apply_min_window_size(SDL_Window* window, float scale,
+                                  int want_w, int want_h,
+                                  int max_w, int max_h) {
+    int min_w = (int)(480.0f * scale + 0.5f);
+    int min_h = (int)(400.0f * scale + 0.5f);
+    if (want_w > 0 && min_w > want_w) min_w = want_w;
+    if (want_h > 0 && min_h > want_h) min_h = want_h;
+    if (max_w > 0 && min_w > max_w) min_w = max_w;
+    if (max_h > 0 && min_h > max_h) min_h = max_h;
+    SDL_SetWindowMinimumSize(window, min_w, min_h);
+}
+#endif
+
 static void fit_window_to_display(LauncherPlatform* p, int logical_w, int logical_h) {
     SDL_Rect usable = {0};
     int frame_t = 0, frame_l = 0, frame_b = 0, frame_r = 0;
@@ -106,9 +120,13 @@ static void fit_window_to_display(LauncherPlatform* p, int logical_w, int logica
     float scale;
 
     if (!p || !p->window || logical_w <= 0 || logical_h <= 0) return;
-    scale = p->input_scale > 0.0f ? p->input_scale : 1.0f;
-    want_w = (int)((float)logical_w * scale);
-    want_h = (int)((float)logical_h * scale);
+    /* Preserve exact desktop display_scale when window coords are pixels so
+     * round-tripping pixels/scale never drifts by 1px per launch. */
+    scale = (p->input_scale > 1.001f && p->display_scale > 1.0f)
+                ? p->display_scale
+                : (p->input_scale > 0.0f ? p->input_scale : 1.0f);
+    want_w = (int)((float)logical_w * scale + 0.5f);
+    want_h = (int)((float)logical_h * scale + 0.5f);
 
     if (!window_usable_bounds(p->window, &usable)) {
         // No work area to reason about: honour the scale and let the window
@@ -118,6 +136,9 @@ static void fit_window_to_display(LauncherPlatform* p, int logical_w, int logica
             SDL_SetWindowPosition(p->window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
             launcher_platform_refresh_metrics(p);
         }
+#if !defined(__ANDROID__)
+        apply_min_window_size(p->window, scale, want_w, want_h, 0, 0);
+#endif
         return;
     }
 
@@ -125,7 +146,7 @@ static void fit_window_to_display(LauncherPlatform* p, int logical_w, int logica
     // display's own scale. Platforms without server-side decorations report
     // nothing and leave these at 0, where the margin alone is the slack.
     SDL_GetWindowBordersSize(p->window, &frame_t, &frame_l, &frame_b, &frame_r);
-    margin = (int)(16.0f * scale);
+    margin = (int)(16.0f * scale + 0.5f);
     max_w = usable.w - frame_l - frame_r - margin * 2;
     max_h = usable.h - frame_t - frame_b - margin * 2;
     if (max_w <= 0 || max_h <= 0) {   // a work area smaller than its own chrome
@@ -139,11 +160,15 @@ static void fit_window_to_display(LauncherPlatform* p, int logical_w, int logica
                      want_w < max_w ? want_w : max_w,
                      want_h < max_h ? want_h : max_h,
                      frame_t, frame_l, frame_b, frame_r);
+        p->pending_auto_max = 15;
         SDL_MaximizeWindow(p->window);
     } else {
         place_window(p->window, &usable, want_w, want_h,
                      frame_t, frame_l, frame_b, frame_r);
     }
+#if !defined(__ANDROID__)
+    apply_min_window_size(p->window, scale, want_w, want_h, max_w, max_h);
+#endif
     launcher_platform_refresh_metrics(p);
 }
 
@@ -178,6 +203,9 @@ bool launcher_platform_open(LauncherPlatform* p, const char* title,
     // the live-resize requirement.
     SDL_WindowFlags flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#if !defined(__ANDROID__)
+    flags |= SDL_WINDOW_RESIZABLE;
+#endif
     /* Automated launcher checks (LNG_SCRIPT + LNG_TEST_HIDDEN, as on SDL2)
      * must not steal the user's desktop/focus. */
     if (getenv("LNG_SCRIPT") && getenv("LNG_TEST_HIDDEN")) flags |= SDL_WINDOW_HIDDEN;
@@ -209,11 +237,13 @@ bool launcher_platform_open(LauncherPlatform* p, const char* title,
     SDL_GL_MakeCurrent(p->window, p->gl);
     SDL_GL_SetSwapInterval(1);   // vsync — a launcher has no reason to spin
 
+    p->restored_logical_w = logical_w;
+    p->restored_logical_h = logical_h;
     launcher_platform_refresh_metrics(p);
 
     // The window was created `logical_w` PIXELS wide. Where the point/pixel
     // split is synthesized (Windows, X11) that is only logical_w/scale logical
-    // units — a 1100-unit layout arriving in 733 of them drops straight to the
+    // units — a 1080-unit layout arriving in 720 of them drops straight to the
     // narrow one-column breakpoint on a 150% desktop — so this asks for the
     // pixels the requested logical size really needs, and keeps the result
     // reachable on displays that cannot show them all.
@@ -274,11 +304,23 @@ void launcher_platform_refresh_metrics(LauncherPlatform* p) {
     // logical units and the backend renders it at pixel density, which is the
     // same shape as the Retina model rather than a second scaling scheme.
     if (s > 1.0f && win_w > 0 && p->pixel_w == win_w) {
-        p->logical_w = (int)((float)p->pixel_w / s);
-        p->logical_h = (int)((float)p->pixel_h / s);
+        p->logical_w = (int)((float)p->pixel_w / s + 0.5f);
+        p->logical_h = (int)((float)p->pixel_h / s + 0.5f);
     }
     if (p->logical_w > 0)
         p->input_scale = (float)win_w / (float)p->logical_w;
+
+    {
+        const SDL_WindowFlags wf = SDL_GetWindowFlags(p->window);
+        if ((wf & (SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN)) != 0) {
+            p->pending_auto_max = 0;
+        } else if (p->pending_auto_max > 0) {
+            --p->pending_auto_max;
+        } else if (p->logical_w > 0 && p->logical_h > 0) {
+            p->restored_logical_w = p->logical_w;
+            p->restored_logical_h = p->logical_h;
+        }
+    }
 }
 
 void launcher_platform_present(LauncherPlatform* p) {
