@@ -58,6 +58,8 @@ set(_SOE_SOURCES
     src/asset_cache.c
     src/coop_2p.c
     src/spc_jukebox.c
+    src/custom_music.c
+    src/third_party/audio_decoders.c
 )
 if(ANDROID)
     set(_SOE_TARGET SecretOfEvermoreSNESRecomp)

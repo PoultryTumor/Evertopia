@@ -35,6 +35,7 @@
 #include "game_rtl.h"
 #include "slide_menu.h"
 #include "asset_cache.h"
+#include "custom_music.h"
 
 #include "beam_frame_driver.h"
 
@@ -43,6 +44,7 @@ void GameRunOneFrame(void)
     SoeProcessPendingJukeboxSong();
     SoeRoomTransitionDrainIfReady();
     snes_beam_frame_driver_run_frame();
+    SoeCustomMusicSyncFrame();
 }
 
 #include "slide_menu.h"

@@ -31,6 +31,7 @@
  */
 
 #include "slide_menu.h"
+#include "custom_music.h"
 #ifdef __ANDROID__
 #include "android_touch.h"
 #endif
@@ -205,12 +206,15 @@ enum {
 
 /* Tab 2: Audio Options */
 enum {
-    AUDIO_OPT_ENABLE = 0,       /* ON, OFF */
-    AUDIO_OPT_VOLUME = 1,       /* 0%..100% (5% steps) */
-    AUDIO_OPT_FREQ = 2,         /* 22050, 32040, 44100, 48000 Hz */
-    AUDIO_OPT_SAMPLES = 3,      /* 256, 512, 1024, 2048 */
-    AUDIO_OPT_RESET = 4,        /* [ Reset Audio Settings to Default ] */
-    AUDIO_OPT_COUNT = 5
+    AUDIO_OPT_ENABLE = 0,          /* ON, OFF */
+    AUDIO_OPT_VOLUME = 1,          /* 0%..100% (5% steps) */
+    AUDIO_OPT_SOUNDTRACK_PACK = 2, /* Default (soundtracks/), Original (SPC), or subfolder pack */
+    AUDIO_OPT_CUSTOM_VOL = 3,      /* 0%..150% (5% steps, default 70%) */
+    AUDIO_OPT_RESCAN_PACKS = 4,    /* [ Rescan Soundtrack Packs ] */
+    AUDIO_OPT_FREQ = 5,            /* 22050, 32040, 44100, 48000 Hz */
+    AUDIO_OPT_SAMPLES = 6,         /* 256, 512, 1024, 2048 */
+    AUDIO_OPT_RESET = 7,           /* [ Reset Audio Settings to Default ] */
+    AUDIO_OPT_COUNT = 8
 };
 
 static int s_av_scroll = 0;
@@ -2152,8 +2156,8 @@ typedef struct {
 static const SoeGlassPalette kGlassPalettes[DIALOG_GLASS_COUNT] = {
     /* 0: Omnitopia (Signature Royal Blue Glass - Default) */
     { "Omnitopia",  26,  76, 182,  10, 32, 98,  20, 34, 50,  12, 22, 36,   7,  9, 10,   6, 10, 24, 184 },
-    /* 1: Volcano (Semi-muted Burnt Amber / Volcanic Orange) */
-    { "Volcano",   148,  72,  28,  72, 30, 12,  40, 24, 14,  28, 16, 10,  10,  7,  4,  18,  8,  4, 188 },
+    /* 1: Volcano (Fiery Molten Magma / Volcanic Orange-Red) */
+    { "Volcano",   196,  56,  14,  98, 18,  6,  56, 22,  8,  38, 14,  6,  10,  6,  2,  26,  6,  2, 192 },
     /* 2: Swamp (Muted Moss / Emerald Green) */
     { "Swamp",      28,  98,  56,  12, 44, 24,  18, 38, 24,  12, 26, 16,   6, 10,  7,   6, 16, 10, 186 },
     /* 3: Nobilia (Muted Desert Sandstone Bronze-Gold) */
@@ -2606,6 +2610,184 @@ static void BlurRegionGaussian(uint32_t *pixels, int stride, int frame_w, int fr
     }
 }
 
+/*
+ * High-definition full-float multi-pass frosted glass renderer dedicated to
+ * the slide-out settings drawer (conversation dialogue boxes keep BlurRegionGaussian).
+ * Uses 3 cascaded O(1) separable box-blur passes (radii 4, 5, 4 -> sigma ~4.6 px)
+ * in float precision to eliminate 8-bit banding and pixelation, applies subtle
+ * frosted vibrancy, high-opacity glass tinting (88% -> 92%), curved top glass
+ * sheen, crisp inner edge highlight, and a soft exterior drop shadow.
+ */
+static void RenderSlideMenuFrostedGlassHD(uint32_t *pixels, int stride,
+                                          int frame_w, int frame_h,
+                                          int rx0, int rx1, int drawer_right_edge,
+                                          const SoeGlassPalette *pal)
+{
+    if (!pixels || !pal) return;
+    if (rx0 < 0) rx0 = 0;
+    if (rx1 > frame_w) rx1 = frame_w;
+    int rw = rx1 - rx0;
+    int rh = frame_h;
+    if (rw <= 2 || rh <= 2) return;
+
+    static float *s_blur_a = NULL;
+    static float *s_blur_b = NULL;
+    static int s_blur_cap = 0;
+    int need = rw * rh;
+    if (need > s_blur_cap) {
+        free(s_blur_a);
+        free(s_blur_b);
+        s_blur_a = (float *)malloc((size_t)need * 3u * sizeof(float));
+        s_blur_b = (float *)malloc((size_t)need * 3u * sizeof(float));
+        s_blur_cap = (s_blur_a && s_blur_b) ? need : 0;
+    }
+    if (!s_blur_a || !s_blur_b) return;
+
+    /* Copy source RGB into float buffer */
+    for (int y = 0; y < rh; y++) {
+        const uint32_t *src_row = pixels + y * stride + rx0;
+        float *dst_f = s_blur_a + (size_t)y * (size_t)rw * 3u;
+        for (int x = 0; x < rw; x++) {
+            uint32_t p = src_row[x];
+            dst_f[x * 3 + 0] = (float)((p >> 16) & 0xFF);
+            dst_f[x * 3 + 1] = (float)((p >> 8) & 0xFF);
+            dst_f[x * 3 + 2] = (float)(p & 0xFF);
+        }
+    }
+
+    /* 3 cascaded O(1) separable box blurs (radii 4, 5, 4 -> smooth wide Gaussian) */
+    static const int kRadii[3] = { 4, 5, 4 };
+    for (int pass = 0; pass < 3; pass++) {
+        int rad = kRadii[pass];
+        float inv_d = 1.0f / (float)(2 * rad + 1);
+
+        /* Horizontal: s_blur_a -> s_blur_b */
+        for (int y = 0; y < rh; y++) {
+            const float *in_row = s_blur_a + (size_t)y * (size_t)rw * 3u;
+            float *out_row = s_blur_b + (size_t)y * (size_t)rw * 3u;
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+            for (int k = -rad; k <= rad; k++) {
+                int cx = (k < 0) ? 0 : ((k >= rw) ? (rw - 1) : k);
+                sr += in_row[cx * 3 + 0];
+                sg += in_row[cx * 3 + 1];
+                sb += in_row[cx * 3 + 2];
+            }
+            for (int x = 0; x < rw; x++) {
+                out_row[x * 3 + 0] = sr * inv_d;
+                out_row[x * 3 + 1] = sg * inv_d;
+                out_row[x * 3 + 2] = sb * inv_d;
+                int lx = (x - rad < 0) ? 0 : (x - rad);
+                int rx = (x + rad + 1 >= rw) ? (rw - 1) : (x + rad + 1);
+                sr += in_row[rx * 3 + 0] - in_row[lx * 3 + 0];
+                sg += in_row[rx * 3 + 1] - in_row[lx * 3 + 1];
+                sb += in_row[rx * 3 + 2] - in_row[lx * 3 + 2];
+            }
+        }
+
+        /* Vertical: s_blur_b -> s_blur_a */
+        for (int x = 0; x < rw; x++) {
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+            for (int k = -rad; k <= rad; k++) {
+                int cy = (k < 0) ? 0 : ((k >= rh) ? (rh - 1) : k);
+                const float *p = s_blur_b + ((size_t)cy * (size_t)rw + (size_t)x) * 3u;
+                sr += p[0]; sg += p[1]; sb += p[2];
+            }
+            for (int y = 0; y < rh; y++) {
+                float *dst_f = s_blur_a + ((size_t)y * (size_t)rw + (size_t)x) * 3u;
+                dst_f[0] = sr * inv_d;
+                dst_f[1] = sg * inv_d;
+                dst_f[2] = sb * inv_d;
+                int uy = (y - rad < 0) ? 0 : (y - rad);
+                int dy = (y + rad + 1 >= rh) ? (rh - 1) : (y + rad + 1);
+                const float *pu = s_blur_b + ((size_t)uy * (size_t)rw + (size_t)x) * 3u;
+                const float *pd = s_blur_b + ((size_t)dy * (size_t)rw + (size_t)x) * 3u;
+                sr += pd[0] - pu[0];
+                sg += pd[1] - pu[1];
+                sb += pd[2] - pu[2];
+            }
+        }
+    }
+
+    float top_r = (float)pal->top_r;
+    float top_g = (float)pal->top_g;
+    float top_b = (float)pal->top_b;
+    float bot_r = (float)pal->bot_r;
+    float bot_g = (float)pal->bot_g;
+    float bot_b = (float)pal->bot_b;
+    float rim_r = (float)pal->rim_top_r;
+    float rim_g = (float)pal->rim_top_g;
+    float rim_b = (float)pal->rim_top_b;
+
+    /* Composite high-def frosted glass directly from float blur buffer:
+     * denser, more opaque (0.88 top -> 0.92 bottom) with smooth S-curve
+     * gradient, subtle frosted vibrancy, curved top specular sheen, and
+     * crisp inner glass bevel highlight. */
+    for (int y = 0; y < rh; y++) {
+        float t = (rh > 1) ? ((float)y / (float)(rh - 1)) : 0.0f;
+        float ts = t * t * (3.0f - 2.0f * t); /* smoothstep */
+        float tint_alpha = 0.88f + 0.04f * ts;
+        float inv_alpha = 1.0f - tint_alpha;
+
+        /* Curved glass top sheen (quadratic falloff over top 44 px) */
+        float sheen = 0.0f;
+        if (y < 44) {
+            float u = 1.0f - (float)y / 44.0f;
+            sheen = u * u * 20.0f;
+        }
+        float top_rim = (y == 0) ? 0.65f : ((y == 1) ? 0.25f : 0.0f);
+
+        float tr = top_r + (bot_r - top_r) * ts + sheen + rim_r * top_rim;
+        float tg = top_g + (bot_g - top_g) * ts + sheen + rim_g * top_rim;
+        float tb = top_b + (bot_b - top_b) * ts + sheen + rim_b * top_rim;
+
+        uint32_t *row = pixels + y * stride;
+        const float *blur_row = s_blur_a + (size_t)y * (size_t)rw * 3u;
+        for (int lx = 0; lx < rw; lx++) {
+            int x = rx0 + lx;
+            float br = blur_row[lx * 3 + 0];
+            float bg = blur_row[lx * 3 + 1];
+            float bb = blur_row[lx * 3 + 2];
+
+            /* Subtle frosted vibrancy boost (1.14x saturation) so underlying
+             * colors softly illuminate the glass instead of turning muddy */
+            float luma = 0.299f * br + 0.587f * bg + 0.114f * bb;
+            br = luma + (br - luma) * 1.14f;
+            bg = luma + (bg - luma) * 1.14f;
+            bb = luma + (bb - luma) * 1.14f;
+
+            /* Subtle inner highlight just inside the right glass edge */
+            float edge_glint = 0.0f;
+            if (x == drawer_right_edge - 3) edge_glint = 0.45f;
+            else if (x == drawer_right_edge - 4) edge_glint = 0.16f;
+
+            float fr = br * inv_alpha + tr * tint_alpha + rim_r * edge_glint;
+            float fg = bg * inv_alpha + tg * tint_alpha + rim_g * edge_glint;
+            float fb = bb * inv_alpha + tb * tint_alpha + rim_b * edge_glint;
+
+            int r = (int)(fr + 0.5f);
+            int g = (int)(fg + 0.5f);
+            int b = (int)(fb + 0.5f);
+            if (r > 255) r = 255; else if (r < 0) r = 0;
+            if (g > 255) g = 255; else if (g < 0) g = 0;
+            if (b > 255) b = 255; else if (b < 0) b = 0;
+            row[x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+        }
+
+        /* Soft 6px feathered drop shadow cast onto the game world right of the drawer */
+        static const int kShadowAlpha[6] = { 112, 82, 56, 36, 20, 10 };
+        for (int s = 0; s < 6; s++) {
+            int sx = rx1 + s;
+            if (sx >= frame_w) break;
+            uint32_t p = row[sx];
+            int inv = 256 - kShadowAlpha[s];
+            int sr = (((int)((p >> 16) & 0xFF)) * inv) >> 8;
+            int sg = (((int)((p >> 8) & 0xFF)) * inv) >> 8;
+            int sb = (((int)(p & 0xFF)) * inv) >> 8;
+            row[sx] = 0xFF000000u | ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | (uint32_t)sb;
+        }
+    }
+}
+
 static inline void AddSpecularPixel(uint32_t *p, int add_r, int add_g, int add_b)
 {
     uint32_t orig = *p;
@@ -3032,7 +3214,8 @@ static void GetJukeboxWindowRect(int frame_w, int *out_x, int *out_y, int *out_w
     int dbg_x, dbg_y, dbg_w, dbg_h;
     GetDebugStackAnchorRect(frame_w, &dbg_x, &dbg_y, &dbg_w, &dbg_h);
     (void)dbg_w;
-    int w = (dbg_x - 4 >= 164) ? 160 : 144; /* 20 or 18 x 8px tiles so it never overlaps Debug Tools */
+    int avail = dbg_x - 8;
+    int w = (avail >= 216) ? 216 : ((avail >= 184) ? 184 : ((avail >= 160) ? 160 : 144));
     int h = dbg_h;
     int x = dbg_x - w - 4;
     if (x < 4) x = 4;
@@ -4609,7 +4792,14 @@ static void ActivateJukeboxSelection(void)
     if (s_jukebox_lock_song) {
         s_jukebox_locked_song_id = (int)song_id;
     }
-    snprintf(s_debug_toast, sizeof(s_debug_toast), "Jukebox -> Song $%02X", (unsigned)song_id);
+    SoeCustomAudioFmt cfmt = SoeCustomMusicGetTrackFormat(song_id);
+    if (cfmt != SOE_AUDIO_FMT_NONE) {
+        snprintf(s_debug_toast, sizeof(s_debug_toast), "%02u %s [Custom: %s]",
+                 (unsigned)song_id, SoeGetTrackTitle(song_id), SoeCustomMusicFormatTag(cfmt));
+    } else {
+        snprintf(s_debug_toast, sizeof(s_debug_toast), "%02u %s [Original SPC]",
+                 (unsigned)song_id, SoeGetTrackTitle(song_id));
+    }
     s_debug_toast_timer = 90;
 }
 
@@ -4787,6 +4977,8 @@ void SoeProcessPendingJukeboxSong(void)
         SyncToasterDogSfx(g_snes->cart->rom, g_snes->apu);
     }
     SoeSyncJukeboxRomPatches();
+    SoeCustomMusicNotifyJukeboxPlay((uint8_t)song_id);
+    SoeCustomMusicSyncFrame();
     snesrecomp_desktop_request_clock_reset();
 }
 
@@ -5751,6 +5943,7 @@ static void *SoeOpenLame(void)
 int SoeExportAllMusic(void)
 {
     WatchdogSetEnabled(0);
+    SoeCustomMusicSetExportBypass(true);
     soe_mkdir("Extract");
     soe_mkdir("Extract/MUSIC");
     FILE *init_pf = fopen("Extract/MUSIC/progress.txt", "w");
@@ -5867,8 +6060,11 @@ int SoeExportAllMusic(void)
                 if (w >= 0) {
                     int w2 = l_flush(gf, mp3buf + w, (int)(mp3_cap - (size_t)w));
                     if (w2 >= 0) {
-                        char path[128];
-                        snprintf(path, sizeof(path), "Extract/MUSIC/song_%02X.mp3", (unsigned)song_id);
+                        char safe_title[96];
+                        SoeSanitizeFilename(SoeGetTrackTitle(song_id), safe_title, sizeof(safe_title));
+                        char path[160];
+                        snprintf(path, sizeof(path), "Extract/MUSIC/%02u - %s.mp3",
+                                 (unsigned)song_id, safe_title[0] ? safe_title : "Track");
                         FILE *mf = fopen(path, "wb");
                         if (mf) {
                             ok = fwrite(mp3buf, 1, (size_t)(w + w2), mf) == (size_t)(w + w2);
@@ -5889,6 +6085,7 @@ int SoeExportAllMusic(void)
 
     free(pcm);
     free(mp3buf);
+    SoeCustomMusicSetExportBypass(false);
     WatchdogSetEnabled(1);
     snprintf(s_debug_toast, sizeof(s_debug_toast), "Exported %d songs to ./Extract/MUSIC/!", exported);
     s_debug_toast_timer = 240;
@@ -5919,6 +6116,7 @@ static void SoeApuMemFunc(SaveLoadInfo *info, void *data, size_t data_size)
 int SoeExportAllSpc(void)
 {
     WatchdogSetEnabled(0);
+    SoeCustomMusicSetExportBypass(true);
     soe_mkdir("Extract");
     soe_mkdir("Extract/SPC");
     FILE *init_pf = fopen("Extract/SPC/progress.txt", "w");
@@ -6027,7 +6225,7 @@ int SoeExportAllSpc(void)
         spc_buf[0x2B] = spc->sp;
 
         char title[33];
-        snprintf(title, sizeof(title), "Track %02d (ID $%02X)", idx + 1, (unsigned)song_id);
+        snprintf(title, sizeof(title), "%s", SoeGetTrackTitle(song_id));
         size_t tlen = strlen(title);
         if (tlen > 32) tlen = 32;
         memcpy(spc_buf + 0x2E, title, tlen);
@@ -6065,9 +6263,17 @@ int SoeExportAllSpc(void)
         memcpy(spc_buf + 0x10100, apu->dsp->ram, 0x80u);
         RtlApuUnlock();
 
-        char path[128];
-        snprintf(path, sizeof(path), "Extract/SPC/Track %02d (ID $%02X).spc",
+        /* Remove legacy unnamed Track XX (ID $YY).spc if upgrading from an earlier export */
+        char legacy_path[128];
+        snprintf(legacy_path, sizeof(legacy_path), "Extract/SPC/Track %02d (ID $%02X).spc",
                  idx + 1, (unsigned)song_id);
+        (void)remove(legacy_path);
+
+        char safe_title[96];
+        SoeSanitizeFilename(SoeGetTrackTitle(song_id), safe_title, sizeof(safe_title));
+        char path[160];
+        snprintf(path, sizeof(path), "Extract/SPC/%02u - %s.spc",
+                 (unsigned)song_id, safe_title[0] ? safe_title : "Track");
         FILE *sf = fopen(path, "wb");
         if (sf) {
             if (fwrite(spc_buf, 1, 66048u, sf) == 66048u) {
@@ -6084,6 +6290,7 @@ int SoeExportAllSpc(void)
 
     free(spc_buf);
     free(clean_apu_buf);
+    SoeCustomMusicSetExportBypass(false);
     WatchdogSetEnabled(1);
     snprintf(s_debug_toast, sizeof(s_debug_toast), "Exported %d tracks to ./Extract/SPC/!", exported);
     s_debug_toast_timer = 240;
@@ -6724,7 +6931,15 @@ void SoeEnsureLauncherMusicExtracted(void)
 
 void SoeMixUiAudio(int16_t *pcm, int frames, int channels, int sample_rate)
 {
-    if (!s_ui_sfx_initialized || !s_ui_sfx_mutex || !pcm || frames <= 0 || channels <= 0 || sample_rate <= 0) {
+    if (!pcm || frames <= 0 || channels <= 0 || sample_rate <= 0) {
+        return;
+    }
+
+    /* Mix active custom soundtrack stream lock-free into the host audio buffer
+     * (runs alongside SPC700 SFX output, independent of UI SFX mutex). */
+    SoeCustomMusicMix(pcm, frames, channels, sample_rate);
+
+    if (!s_ui_sfx_initialized || !s_ui_sfx_mutex) {
         return;
     }
 
@@ -7399,6 +7614,7 @@ static void SoeResetVideoToDefault(bool show_toast)
     g_config.audio_freq = 48000;
     g_config.audio_samples = 512;
     snesrecomp_apply_audio_settings(true);
+    SoeCustomMusicResetSettings();
     SoeApplyDefaultCrtSettings();
     SoeSaveCrtConfig();
     g_config_dirty = true;
@@ -7654,6 +7870,29 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             if (vol > 100) vol = 100;
             g_config.volume = vol;
             snesrecomp_apply_audio_settings(false);
+            break;
+        }
+        case AUDIO_OPT_SOUNDTRACK_PACK:
+            SoeCustomMusicCyclePack(direction);
+            SoeCustomMusicSyncFrame();
+            break;
+        case AUDIO_OPT_CUSTOM_VOL: {
+            int cvol = SoeCustomMusicGetVolumePercent() + (direction >= 0 ? 5 : -5);
+            if (cvol < 0) cvol = 0;
+            if (cvol > 150) cvol = 150;
+            SoeCustomMusicSetVolumePercent(cvol);
+            SoeCustomMusicSyncFrame();
+            break;
+        }
+        case AUDIO_OPT_RESCAN_PACKS: {
+            int found = SoeCustomMusicRescan();
+            SoeCustomMusicSyncFrame();
+            int npacks = SoeCustomMusicGetPackCount() - 2;
+            if (npacks < 0) npacks = 0;
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Rescanned: %d pack(s), %d track(s) active",
+                     npacks, found);
+            SoeSetMenuToast(msg);
             break;
         }
         case AUDIO_OPT_FREQ: {
@@ -9550,6 +9789,7 @@ void SoeSlideMenuInit(void)
     s_fix_dog_leveling = true;
     s_fix_softlocks = true;
     SoeLoadDebugConfig();
+    SoeCustomMusicInit();
 
     if (getenv("SOE_OPEN_MENU")) {
         s_menu_open = true;
@@ -9722,6 +9962,7 @@ void SoeMenuPausedTick(void)
 {
     PollMenuKeyboardDirect();
     SoeProcessPendingJukeboxSong();
+    SoeCustomMusicSyncFrame();
 }
 
 typedef struct {
@@ -11912,45 +12153,11 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         if (rx1 > frame_w) rx1 = frame_w;
 
         if (rx1 > rx0) {
-            /* 3-pass cascaded Gaussian blur for a smooth, deep frosted glass backdrop */
-            BlurRegionGaussian(pixels, stride, frame_w, frame_h, rx0, 0, rx1, frame_h);
-            BlurRegionGaussian(pixels, stride, frame_w, frame_h, rx0, 0, rx1, frame_h);
-            BlurRegionGaussian(pixels, stride, frame_w, frame_h, rx0, 0, rx1, frame_h);
-
             int p_idx = (int)s_dialog_theme;
             if (p_idx < 0 || p_idx >= DIALOG_GLASS_COUNT) p_idx = 0;
             const SoeGlassPalette *pal = &kGlassPalettes[p_idx];
-
-            float top_r = (float)pal->top_r;
-            float top_g = (float)pal->top_g;
-            float top_b = (float)pal->top_b;
-            float bot_r = (float)pal->bot_r;
-            float bot_g = (float)pal->bot_g;
-            float bot_b = (float)pal->bot_b;
-            float tint_alpha = 0.80f;
-
-            for (int y = 0; y < frame_h; y++) {
-                float t = (frame_h > 1) ? ((float)y / (float)(frame_h - 1)) : 0.0f;
-                /* Smooth ease curve + subtle top specular highlight, zero noise/dithering */
-                float sheen = (y < 32) ? ((1.0f - (float)y / 32.0f) * 14.0f) : 0.0f;
-                float tr = top_r + (bot_r - top_r) * t + sheen;
-                float tg = top_g + (bot_g - top_g) * t + sheen;
-                float tb = top_b + (bot_b - top_b) * t + sheen;
-                uint32_t *row = pixels + y * stride;
-                for (int x = rx0; x < rx1; x++) {
-                    uint32_t bg = row[x];
-                    float br = (float)((bg >> 16) & 0xFF);
-                    float bgc = (float)((bg >> 8) & 0xFF);
-                    float bb = (float)(bg & 0xFF);
-                    int r = (int)(br * (1.0f - tint_alpha) + tr * tint_alpha);
-                    int g = (int)(bgc * (1.0f - tint_alpha) + tg * tint_alpha);
-                    int b = (int)(bb * (1.0f - tint_alpha) + tb * tint_alpha);
-                    if (r > 255) r = 255; else if (r < 0) r = 0;
-                    if (g > 255) g = 255; else if (g < 0) g = 0;
-                    if (b > 255) b = 255; else if (b < 0) b = 0;
-                    row[x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-                }
-            }
+            RenderSlideMenuFrostedGlassHD(pixels, stride, frame_w, frame_h,
+                                          rx0, rx1, drawer_x + drawer_w, pal);
         }
 
         /* Vertical accent right edge line */
@@ -12435,7 +12642,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
                 int text_y = row_y + 2;
                 char label_buf[64] = "";
-                char val_buf[48] = "";
+                char val_buf[64] = "";
 
                 switch (i) {
                 case AUDIO_OPT_ENABLE:
@@ -12446,6 +12653,30 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 case AUDIO_OPT_VOLUME:
                     snprintf(label_buf, sizeof(label_buf), "Master Volume");
                     snprintf(val_buf, sizeof(val_buf), "%d%%", g_config.volume);
+                    break;
+                case AUDIO_OPT_SOUNDTRACK_PACK: {
+                    int pidx = SoeCustomMusicGetActivePackIndex();
+                    const char *pname = SoeCustomMusicGetActivePackDisplayName();
+                    int pcnt = SoeCustomMusicGetPackTrackCount(pidx);
+                    snprintf(label_buf, sizeof(label_buf), "Soundtrack Pack");
+                    if (pidx == 1) {
+                        snprintf(val_buf, sizeof(val_buf), "Original (SPC)");
+                    } else if (pidx == 0) {
+                        snprintf(val_buf, sizeof(val_buf), "Default (%d)", pcnt);
+                    } else {
+                        char short_name[22];
+                        snprintf(short_name, sizeof(short_name), "%.18s%s",
+                                 pname, strlen(pname) > 18 ? ".." : "");
+                        snprintf(val_buf, sizeof(val_buf), "%s (%d)", short_name, pcnt);
+                    }
+                    break;
+                }
+                case AUDIO_OPT_CUSTOM_VOL:
+                    snprintf(label_buf, sizeof(label_buf), "Custom Music Volume");
+                    snprintf(val_buf, sizeof(val_buf), "%d%%", SoeCustomMusicGetVolumePercent());
+                    break;
+                case AUDIO_OPT_RESCAN_PACKS:
+                    snprintf(label_buf, sizeof(label_buf), "[ Rescan Soundtrack Packs ]");
                     break;
                 case AUDIO_OPT_FREQ:
                     snprintf(label_buf, sizeof(label_buf), "Audio Sample Rate");
@@ -12460,11 +12691,13 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     break;
                 }
 
-                if (i == AUDIO_OPT_RESET) {
+                if (i == AUDIO_OPT_RESET || i == AUDIO_OPT_RESCAN_PACKS) {
                     int tw = MeasureSmallText(label_buf);
                     int cx = content_x + (content_w - tw) / 2;
-                    DrawSmallText(pixels, stride, frame_h, cx, text_y, label_buf,
-                                  is_sel ? 0xFFFFB454u : 0xFFE89838u);
+                    uint32_t btn_col = (i == AUDIO_OPT_RESCAN_PACKS)
+                        ? (is_sel ? 0xFF90FFB8u : 0xFF60E0A0u)
+                        : (is_sel ? 0xFFFFB454u : 0xFFE89838u);
+                    DrawSmallText(pixels, stride, frame_h, cx, text_y, label_buf, btn_col);
                 } else {
                     DrawSmallText(pixels, stride, frame_h, content_x + 10, text_y, label_buf,
                                   is_sel ? tc.sel_text_col : 0xFFFFFFFF);
@@ -12479,6 +12712,9 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             static const char *const kAudioDescs[AUDIO_OPT_COUNT] = {
                 "* Enables or mutes host audio output.",
                 "* Adjusts master mixer volume (0% to 100%).",
+                "* Switch live between Original SPC and soundtracks/ packs.",
+                "* Relative volume for custom FLAC/OGG/WAV/PCM/MP3 music.",
+                "* Rescan soundtracks/ and refresh TRACKLIST.txt + README.txt.",
                 "* Sets audio output sample rate (22050-48000 Hz).",
                 "* Sets audio buffer size (256-2048 samples).",
                 "* Restores Audio settings to defaults."
@@ -12910,16 +13146,27 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             if (dbg_stack) {
                 int music_y = coord_y - 17;
                 uint16_t music_id = ReadLe16(&g_ram[0x0E4D]);
-                char mus_str[28];
-                snprintf(mus_str, sizeof(mus_str), "Music ID: %u ($%02X)",
-                         (unsigned)music_id, (unsigned)(music_id & 0xFFu));
+                uint8_t mid8 = (uint8_t)(music_id & 0xFFu);
+                const char *mtitle = SoeGetTrackTitle(mid8);
+                SoeCustomAudioFmt mfmt = SoeCustomMusicGetTrackFormat(mid8);
+                char mus_str[48];
+                if (mfmt != SOE_AUDIO_FMT_NONE) {
+                    snprintf(mus_str, sizeof(mus_str), "%02u %.16s [%s]",
+                             (unsigned)mid8, mtitle, SoeCustomMusicFormatTag(mfmt));
+                } else {
+                    snprintf(mus_str, sizeof(mus_str), "%02u %.22s",
+                             (unsigned)mid8, mtitle);
+                }
+                while (MeasureSmallText(mus_str) > coord_w - 8 && strlen(mus_str) > 6) {
+                    mus_str[strlen(mus_str) - 1] = '\0';
+                }
                 int mus_tw = MeasureSmallText(mus_str);
                 DrawThemedHighlightRect(pixels, stride, frame_h,
                                         coord_x, music_y, coord_w, coord_h,
                                         &tc, false);
                 DrawSmallText(pixels, stride, frame_h,
                               coord_x + (coord_w - mus_tw) / 2, music_y + text_y_off,
-                              mus_str, 0xFFFFFFFF);
+                              mus_str, (mfmt != SOE_AUDIO_FMT_NONE) ? 0xFF90FFB8u : 0xFFFFFFFF);
             }
 
             /* Two sub-containers for X and Y matching the dropdown styling */
@@ -13151,18 +13398,29 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
             uint16_t cur_song = ReadLe16(&g_ram[0x0E4D]);
             bool has_song_playing = (g_ram[0x0E4B] != 0);
-            char jb_sub[40];
+            uint8_t cur_sid = (uint8_t)(cur_song & 0xFFu);
+            SoeCustomAudioFmt cur_fmt = has_song_playing ? SoeCustomMusicGetTrackFormat(cur_sid) : SOE_AUDIO_FMT_NONE;
+            char jb_sub[64];
             if (has_song_playing) {
-                snprintf(jb_sub, sizeof(jb_sub), "Now: Song $%02X  [%d/%d]",
-                         (unsigned)cur_song,
-                         (s_jukebox_song_count > 0) ? (s_jukebox_cursor + 1) : 0,
-                         s_jukebox_song_count);
+                if (cur_fmt != SOE_AUDIO_FMT_NONE) {
+                    snprintf(jb_sub, sizeof(jb_sub), "%02u [Custom: %s] [%d/%d]",
+                             (unsigned)cur_sid,
+                             SoeCustomMusicFormatTag(cur_fmt),
+                             (s_jukebox_song_count > 0) ? (s_jukebox_cursor + 1) : 0,
+                             s_jukebox_song_count);
+                } else {
+                    snprintf(jb_sub, sizeof(jb_sub), "%02u [Original SPC] [%d/%d]",
+                             (unsigned)cur_sid,
+                             (s_jukebox_song_count > 0) ? (s_jukebox_cursor + 1) : 0,
+                             s_jukebox_song_count);
+                }
             } else {
                 snprintf(jb_sub, sizeof(jb_sub), "Now: --  [%d/%d]",
                          (s_jukebox_song_count > 0) ? (s_jukebox_cursor + 1) : 0,
                          s_jukebox_song_count);
             }
-            DrawSmallText(pixels, stride, frame_h, jb_x + 11, jb_y + 18, jb_sub, 0xFF90F0FF);
+            DrawSmallText(pixels, stride, frame_h, jb_x + 11, jb_y + 18, jb_sub,
+                          (cur_fmt != SOE_AUDIO_FMT_NONE) ? 0xFF90FFB8u : 0xFF90F0FFu);
 
             DrawSemiTransparentRect(pixels, stride, frame_h,
                                     jb_x + 9, jb_y + 27, jb_w - 18, 1,
@@ -13202,11 +13460,32 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     DrawSmallText(pixels, stride, frame_h, jb_x + 12, row_y, ">", 0xFFFFFFFF);
                 }
 
-                char song_buf[36];
-                snprintf(song_buf, sizeof(song_buf), "Track %02d (ID $%02X)%s",
-                         idx + 1, (unsigned)sid, is_playing ? " *" : "");
+                SoeCustomAudioFmt row_fmt = SoeCustomMusicGetTrackFormat(sid);
+                const char *title = SoeGetTrackTitle(sid);
+                char tag_buf[16] = "";
+                if (row_fmt != SOE_AUDIO_FMT_NONE) {
+                    snprintf(tag_buf, sizeof(tag_buf), "[%s]", SoeCustomMusicFormatTag(row_fmt));
+                }
+                int max_row_w = jb_w - 38 - (tag_buf[0] ? (MeasureSmallText(tag_buf) + 3) : 0);
+                char song_buf[64];
+                snprintf(song_buf, sizeof(song_buf), "%02u %s%s",
+                         (unsigned)sid, title, is_playing ? " *" : "");
+                if (MeasureSmallText(song_buf) > max_row_w) {
+                    size_t slen = strlen(song_buf);
+                    while (slen > 5 && MeasureSmallText(song_buf) > max_row_w - 6) {
+                        song_buf[--slen] = '\0';
+                    }
+                    if (slen + 2 < sizeof(song_buf)) {
+                        strcat(song_buf, "..");
+                    }
+                }
                 uint32_t col = is_playing ? 0xFF60FF60 : (is_sel ? 0xFFFFFFFF : jb_tc.subtext_col);
                 DrawSmallText(pixels, stride, frame_h, jb_x + 20, row_y, song_buf, col);
+                if (tag_buf[0]) {
+                    int tw = MeasureSmallText(tag_buf);
+                    DrawSmallText(pixels, stride, frame_h, jb_x + jb_w - 19 - tw, row_y,
+                                  tag_buf, is_sel ? 0xFF90FFB8u : 0xFF60D898u);
+                }
             }
 
             {

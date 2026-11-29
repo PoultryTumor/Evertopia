@@ -6,7 +6,89 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ---
 
+## Custom Soundtracks (FLAC / OGG / WAV / MP3 / MSU-1)
+
+Want to swap in one favorite remix, replace a few boss themes, or play the entire game with an orchestral or MSU-1 soundtrack? **No converters, no patching, and no config files required** — just drop your audio files into the `soundtracks/` folder and hit Play.
+
+Evertopia automatically isolates background music from the SNES SPC700 sound chip, so **every gameplay sound effect** (sword swings, dog barks, alchemy casts, menu beeps) stays 100% intact while your custom tracks fade in, fade out, and pause right alongside the game.
+
+### Quick Start (30-Second Setup)
+
+When you launch Evertopia, it automatically creates a `soundtracks/` folder right next to the app with two helpful files inside: **`README.txt`** and **`TRACKLIST.txt`**.
+
+1. **Find the song number** in `soundtracks/TRACKLIST.txt` (for example, `21` = *Main Title*, `08` = *Southern Jungle*, `16` = *Major Enemy*).
+2. **Rename your audio file so it starts with that number** — anything after the number is optional:
+   - `21.mp3` *(works!)*
+   - `21 - Main Title.flac` *(works!)*
+   - `08_Southern_Jungle.ogg` *(works!)*
+   - `0x15.wav` *(hex IDs work too!)*
+   - `Main Title.flac` *(exact song titles work too!)*
+   - `soe_msu-21.pcm` *(SNES MSU-1 `.pcm` files work natively!)*
+3. **Drop the file into `soundtracks/` and play!**
+   - Any track you don't replace automatically keeps playing the original SNES music — partial packs work out of the box.
+   - If a file is ever corrupt or unreadable, Evertopia won't crash; it simply logs a warning and falls back to the original SNES track.
+
+**Supported formats:** `.flac`, `.ogg`, `.wav`, `.pcm` (SNES MSU-1), and `.mp3`.
+If you put multiple formats of the same track in the same folder, Evertopia automatically picks the highest quality: **`FLAC → OGG → WAV → PCM (MSU-1) → MP3`**.
+
+> **Volume Tip:** Modern mastered FLACs and MP3s are often louder than raw 1995 SNES audio. Evertopia defaults **Custom Music Volume** to **70%** to balance the mix, and you can dial it anywhere from `0%` to `150%` live in **Settings → Audio Options → Custom Music Volume**.
+
+### Multiple Soundtrack Packs & Live Switching (Optional)
+
+Want to keep several soundtracks installed and flip between them mid-game? Just give each soundtrack its own subfolder inside `soundtracks/`:
+
+```text
+soundtracks/
+├── Orchestral/
+│   ├── 21 - Main Title.flac
+│   └── 08 - Southern Jungle.flac
+└── Chiptune_Remix/
+    └── 08.ogg
+```
+
+Open the in-game menu (`F1` / `Esc` / `LT`) → **Audio Options**:
+- **Soundtrack Pack:** Switch live between **`Default (soundtracks/)`**, **`Original (SPC)`**, and any subfolder pack — no restart needed!
+- **Custom Music Volume:** Independently adjust custom soundtrack loudness without changing SFX volume.
+- **Rescan Soundtrack Packs:** Pick up newly added songs or folders while the game is still running (and refresh `TRACKLIST.txt` + `README.txt`).
+
+You can also preview any original or custom track right inside the **In-Game Jukebox** (Debug Overlay `F2` / `RT` → **Jukebox**), which shows all **69 named tracks** along with whether each track is playing **`[Original SPC]`** or **`[Custom: FLAC/OGG/WAV/PCM/MP3]`**.
+
+### Where Is `soundtracks/` Located?
+- **Linux & Windows:** Inside your Evertopia folder, right beside the `Evertopia` executable (`Evertopia/soundtracks/`).
+- **Android:** Inside Evertopia's accessible app folder: `Android/data/com.evertopia.app/files/soundtracks/` (accessible via USB or Android file managers — no root or extra permissions required).
+
+### Advanced: Custom Loop Points & Per-Track Volume (Optional)
+
+By default, custom songs loop seamlessly from end to start (and short fanfares like *Item Fanfare*, *Victory Fanfare*, *Good Night*, and *Game Over* play once). If your track has an intro you only want to hear once, Evertopia supports three seamless looping methods:
+
+1. **Embedded Audio Tags (OGG / FLAC):** Automatically reads standard `LOOPSTART` and `LOOPLENGTH` (or `LOOPEND`) tags in PCM sample frames (the same standard used across RPG Maker, Godot, and MSU-1 communities).
+2. **SNES MSU-1 (`.pcm`):** Automatically reads the standard 8-byte `MSU1` header and sample-accurate 32-bit loop point (44.1 kHz 16-bit stereo PCM).
+3. **Optional `pack.json` (Any Format):** Drop a small `pack.json` file into `soundtracks/` or your pack subfolder to set loop points (in seconds like `4.25` or exact PCM sample frames), one-shot playback (`"loop": false`), or per-track volume trim (`"gain_db"`):
+
+```json
+{
+  "08": {
+    "loop": true,
+    "loop_start": 4.25,
+    "loop_end": 128.5,
+    "gain_db": -3.0
+  }
+}
+```
+
+---
+
 ## What's New
+
+### v1.1.0
+- **Custom Soundtrack System (`soundtracks/` — FLAC, OGG, WAV, MP3 & MSU-1 `.pcm`):**
+  - Drop audio files directly into `soundtracks/` (or organize multiple packs into `soundtracks/<PackName>/` subfolders) using flexible numeric ID, hex ID (`0x15`), canonical title, or MSU-1 (`-21.pcm`) matching with automatic quality priority (`FLAC → OGG → WAV → PCM → MP3`) and seamless partial-pack fallback to original SNES audio.
+  - **SPC700 BGM-Only Voice Isolation:** Silences only SPC700 background music voices while preserving 100% of native SNES gameplay sound effects, and tracks the game's live BGM volume register so room fades, cutscenes, and pauses drive custom tracks smoothly.
+  - **Zero-Dependency Background Streaming & Seamless Looping:** Vendored single-header public-domain/MIT decoders (`dr_flac`, `stb_vorbis`, `dr_wav`, `dr_mp3`, plus native MSU-1 `.pcm`) stream from disk on a background thread into a lock-free SPSC ring buffer with embedded `LOOPSTART`/`LOOPLENGTH`/`LOOPEND` tag support and optional per-track `pack.json` overrides (`loop`, `loop_start`, `loop_end`, `gain_db`).
+  - **In-Game Audio Controls & Auto-Generated Guides:** Added **Soundtrack Pack** (live switching), **Custom Music Volume** (0–150%, default 70%), and **Rescan Soundtrack Packs** to **Audio Options**, plus auto-generated `soundtracks/README.txt` and `soundtracks/TRACKLIST.txt` on launch.
+- **Complete 69-Track Canonical Song Names Everywhere:**
+  - Audited all 69 playable internal ROM song IDs directly against Secret of Evermore's scripts and updated the **In-Game Jukebox** (now showing `[Original SPC]` / `[Custom: <EXT>]` status), **Debug HUD music badge**, **Launcher SPC Jukebox** (automatically upgrading legacy `Track XX (ID $YY).spc` filenames), and both **SPC** and **MP3** exporters (`00 - Machinery` through `69 - Intruder Alarm`).
+- **All Platforms Updated (`v1.1.0`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10100`), and Windows x64 Setup Pack.
 
 ### v1.0.0
 - **Smooth Frame Pacing & High-Refresh VSync Lock:**
@@ -255,6 +337,8 @@ Run `./build/Evertopia` (or copy it beside your `evermore.smc`).
 - **Square Soft / Square USA (Redmond, WA) & Nintendo** — Special thanks to everyone involved in creating **Secret of Evermore** (1995): the designers, programmers, artists, writers, localization team, and **Jeremy Soule** for the unforgettable soundtrack.
 - **Matthew Stanley & Contributors** — Creators of [snesrecomp](https://github.com/RetroPortingToolKit/snesrecomp) and [recomp-ui](https://github.com/RetroPortingToolKit/recomp-ui), which power the static recompiler, beam-aligned PPU/runtime, and launcher.
 - **Kenney** ([www.kenney.nl](https://kenney.nl)) — Creator of **Kenney's Input Prompts** (CC0 1.0 Public Domain), used for the crisp translucent on-screen controller buttons and thumbstick graphics in the Android touch overlay.
+- **SNESmusic.org (SquareTex & YK, androl)** — Community track title list used for Evertopia's 69-track Jukebox, exporters, and `TRACKLIST.txt` (original score by **Jeremy Soule**).
+- **David Reid (`dr_libs`) & Sean Barrett (`stb`)** — Public-domain / MIT single-header `dr_flac`, `dr_mp3`, `dr_wav`, and `stb_vorbis` audio decoders powering zero-dependency custom soundtrack streaming.
 - **snesrev** (`zelda3` / `smw`), **LakeSnes** (`elzo_d` 65816 CPU core), **xander-haj/Z3R**, **SDL3**, **Dear ImGui**, and the SNES preservation and reverse-engineering community.
 
 ---

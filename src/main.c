@@ -29,6 +29,7 @@
 #include "game_rtl.h"
 #include "slide_menu.h"
 #include "spc_jukebox.h"
+#include "custom_music.h"
 #include "asset_cache.h"
 #include "coop_2p.h"
 #include "snesrecomp_rom_identity.h"  /* generated from rom_identity.txt */
@@ -183,6 +184,7 @@ static const char kSoeDefaultConfigIni[] =
 static void SoeConfigureLauncher(struct RecompLauncherCGameInfo *gi)
 {
     if (!gi) return;
+    SoeCustomMusicInit();
 
     /* Enables "Restore Defaults" in the launcher Settings footer */
     static RecompLauncherCSettings s_default_settings;
@@ -249,6 +251,7 @@ static void SoeAfterSnesInit(void)
      * deadline instead of executing ~3,500 redundant iterations per frame. */
     interp_bridge_set_idle_poll(0x80858Fu);
     SoeInitUiSfx();
+    SoeCustomMusicInit();
 #ifdef __ANDROID__
     SoeAndroidFirstBootExtract(SoeAssetCacheInit);
 #else
@@ -371,5 +374,6 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char **argv)
 #ifdef RECOMP_LAUNCHER
     SoeRegisterLauncherSpcJukebox();
 #endif
+    atexit(SoeCustomMusicShutdown);
     return snesrecomp_desktop_main(&kGameHost, argc, argv);
 }
