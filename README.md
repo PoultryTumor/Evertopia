@@ -80,6 +80,12 @@ By default, custom songs loop seamlessly from end to start (and short fanfares l
 
 ## What's New
 
+### v1.1.2
+- **macOS Auto Renderer Startup Fix (PR #4 by [@Morales5T](https://github.com/Morales5T)):**
+  - Fixed startup failure on macOS SDL3 builds (such as Apple Silicon) when `[Graphics] Renderer = auto` is active and no Vulkan portability library is installed (`Failed to load Vulkan Portability library`), even though SDL lists Vulkan as an available driver.
+  - On macOS (`__APPLE__`) SDL3 builds, `Auto` now passes `"vulkan,metal,opengl"` to `SDL_HINT_RENDER_DRIVER` so SDL3 automatically falls back to Metal (or OpenGL) when Vulkan fails to initialize, while explicit renderer choices retain their existing behavior.
+- **All Platforms Updated (`v1.1.2`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10102`), and Windows x64 Setup Pack.
+
 ### v1.1.1
 - **Launcher Dashboard Non-Scrolling Auto-Fit & Unlocked Window Resizing:**
   - Adjusted the launcher's default and fallback geometry to `1080×850` logical UI units so both the **ROM Info / Save** card (left) and **Player / Controller / Extractors** panels (right) fit completely on boot with zero vertical scrollbars.
