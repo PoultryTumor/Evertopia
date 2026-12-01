@@ -251,7 +251,13 @@ static void SoeAfterSnesInit(void)
      * deadline instead of executing ~3,500 redundant iterations per frame. */
     interp_bridge_set_idle_poll(0x80858Fu);
     SoeInitUiSfx();
-    SoeCustomMusicInit();
+    {
+        bool was_ready = (SoeCustomMusicGetPackCount() > 0);
+        SoeCustomMusicInit();
+        if (was_ready) {
+            SoeCustomMusicRescan();
+        }
+    }
 #ifdef __ANDROID__
     SoeAndroidFirstBootExtract(SoeAssetCacheInit);
 #else

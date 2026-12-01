@@ -7889,6 +7889,7 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             SoeCustomMusicSyncFrame();
             int npacks = SoeCustomMusicGetPackCount() - 2;
             if (npacks < 0) npacks = 0;
+            if (SoeCustomMusicGetPackTrackCount(0) > 0) npacks++;
             char msg[64];
             snprintf(msg, sizeof(msg), "Rescanned: %d pack(s), %d track(s) active",
                      npacks, found);

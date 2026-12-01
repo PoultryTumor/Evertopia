@@ -23,12 +23,17 @@
 /keybinds.ini
 /config.ini
 /input.ini
+/last_run_report.json
+/Configs/*
+!/Configs/map_pillarbox.json
+/soundtracks/
 
 .DS_Store
 
 # Android build artifacts & local signing keystore
 /android/.gradle/
 /android/app/build/
+/android/app/src/main/assets/
 /android/app/src/main/jniLibs/
 /android/app/*.keystore
 *.apk

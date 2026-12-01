@@ -18,6 +18,7 @@
 
 #include "custom_music.h"
 
+#include "host_paths.h"
 #include "snes/snes.h"
 #include "snes/apu.h"
 #include "snes/dsp.h"
@@ -140,7 +141,7 @@ static const SoeTrackInfo kSoeTracks[] = {
     { 0x12, "Elephant Graveyard",          "Prehistoria - Mammoth Graveyard",         NULL,          true  },
     { 0x13, "Pirates of Crustacia",        "Antiqua - Crustacia",                     NULL,          true  },
     { 0x14, "Lively Nobilia Marketplace",  "Antiqua - Nobilia Market",                NULL,          true  },
-    { 0x15, "Main Title",                  "Title Screen & File Select Menu",         "Menu",        true  },
+    { 0x15, "Main Title",                  "File Select Menu & Name Entry",           "Menu",        true  },
     { 0x16, "The Professor's Room",        "Omnitopia - Professor Ruffleberg's Lab",  NULL,          true  },
     { 0x17, "Game Over",                   "Game Over Jingle",                        NULL,          false },
     { 0x18, "Raptor Attack!",              "Prehistoria - Raptor Ambush",             NULL,          true  },
@@ -243,8 +244,8 @@ void SoeSanitizeFilename(const char *src, char *dst, size_t dst_sz)
 
 #define SOE_CM_MAX_SONGS       128
 #define SOE_CM_MAX_PACKS       64
-#define SOE_CM_PATH_MAX        512
-#define SOE_CM_NAME_MAX        96
+#define SOE_CM_PATH_MAX        1024
+#define SOE_CM_NAME_MAX        256
 #define SOE_CM_RING_FRAMES     32768u /* power of 2 (~680 ms at 48 kHz) */
 #define SOE_CM_RING_MASK       (SOE_CM_RING_FRAMES - 1u)
 
@@ -271,10 +272,15 @@ typedef struct {
 typedef struct {
     char id_name[SOE_CM_NAME_MAX];      /* "Default", "Original", or folder name */
     char display_name[SOE_CM_NAME_MAX]; /* Shown in UI */
-    char dir_path[SOE_CM_PATH_MAX];     /* "" for Original, "soundtracks" for Default, "soundtracks/<Name>" */
+    char dir_path[SOE_CM_PATH_MAX];     /* "" for Original, resolved soundtracks dir or "<root>/<Name>" */
+    char extra_dir_path[SOE_CM_PATH_MAX]; /* Optional secondary build/soundtracks dir when both exist */
     int track_count;
     SoePackTrackSlot slots[SOE_CM_MAX_SONGS];
 } SoeSoundtrackPack;
+
+static char s_project_root_dir[SOE_CM_PATH_MAX] = "";
+static char s_primary_soundtracks_dir[SOE_CM_PATH_MAX] = "soundtracks";
+static char s_secondary_soundtracks_dir[SOE_CM_PATH_MAX] = "";
 
 static SoeSoundtrackPack s_packs[SOE_CM_MAX_PACKS];
 static int s_pack_count = 0;
@@ -438,6 +444,11 @@ static int CmMatchTrackKey(const char *stem, size_t stem_len, SoeCustomAudioFmt 
                 }
             }
         }
+        /* Additional file-name aliases for shared Title / File Select slot 0x15 */
+        if (strcmp(norm_stem, "fileselectmenu") == 0 ||
+            strcmp(norm_stem, "fileselect") == 0) {
+            return 0x15;
+        }
     }
 
     /* 4. Trailing -NN or _NN (standard SNES MSU-1 pack naming like soe_msu-21.pcm) */
@@ -562,11 +573,211 @@ static const char *JsonParseNumber(const char *p, double *out_val, bool *out_is_
     return p;
 }
 
-static void CmLoadPackJson(SoeSoundtrackPack *pack)
+/* ── Path, Layout & Setup Pack Resolution Helpers ───────────────────────────── */
+
+static bool CmIsDirSep(char c)
 {
-    if (!pack || !pack->dir_path[0]) return;
-    char json_path[SOE_CM_PATH_MAX + 32];
-    snprintf(json_path, sizeof(json_path), "%s/pack.json", pack->dir_path);
+    return c == '/' || c == '\\';
+}
+
+static void CmNormalizeSeparators(char *path)
+{
+    if (!path) return;
+    for (size_t i = 0; path[i]; i++) {
+#ifdef _WIN32
+        if (path[i] == '/') path[i] = '\\';
+#else
+        if (path[i] == '\\') path[i] = '/';
+#endif
+    }
+}
+
+static void CmStripTrailingSeps(char *path)
+{
+    if (!path) return;
+    size_t len = strlen(path);
+    while (len > 1 && CmIsDirSep(path[len - 1])) {
+        if (len == 3 && path[1] == ':') break;
+        path[--len] = '\0';
+    }
+}
+
+static bool CmJoinPath(char *dst, size_t dst_sz, const char *base, const char *leaf)
+{
+    if (!dst || dst_sz == 0) return false;
+    dst[0] = '\0';
+    if (!base || !base[0]) {
+        if (!leaf || !leaf[0]) return false;
+        size_t llen = strlen(leaf);
+        if (llen >= dst_sz) return false;
+        memcpy(dst, leaf, llen + 1);
+        CmNormalizeSeparators(dst);
+        return true;
+    }
+    if (!leaf || !leaf[0]) {
+        size_t blen = strlen(base);
+        if (blen >= dst_sz) return false;
+        memcpy(dst, base, blen + 1);
+        CmNormalizeSeparators(dst);
+        return true;
+    }
+    size_t blen = strlen(base);
+    while (blen > 0 && CmIsDirSep(base[blen - 1])) {
+        if (blen == 1 || (blen == 3 && base[1] == ':')) break;
+        blen--;
+    }
+    while (*leaf && CmIsDirSep(*leaf)) leaf++;
+    size_t llen = strlen(leaf);
+    bool need_sep = (blen > 0 && !CmIsDirSep(base[blen - 1]) && llen > 0);
+    size_t total = blen + (need_sep ? 1u : 0u) + llen;
+    if (total >= dst_sz) return false;
+    memcpy(dst, base, blen);
+    size_t pos = blen;
+    if (need_sep) dst[pos++] = '/';
+    memcpy(dst + pos, leaf, llen);
+    dst[pos + llen] = '\0';
+    CmNormalizeSeparators(dst);
+    return true;
+}
+
+static bool CmParentDir(const char *path, char *out, size_t out_sz)
+{
+    if (!path || !path[0] || !out || out_sz == 0) return false;
+    char tmp[SOE_CM_PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    CmStripTrailingSeps(tmp);
+    char *last = NULL;
+    for (char *p = tmp; *p; p++) {
+        if (CmIsDirSep(*p)) last = p;
+    }
+    if (!last) return false;
+    if (last == tmp) {
+        last[1] = '\0';
+    } else if (last == tmp + 2 && tmp[1] == ':') {
+        last[1] = '\0';
+    } else {
+        *last = '\0';
+    }
+    if (strlen(tmp) >= out_sz) return false;
+    snprintf(out, out_sz, "%s", tmp);
+    CmNormalizeSeparators(out);
+    return true;
+}
+
+static bool CmFileExists(const char *path)
+{
+    if (!path || !path[0]) return false;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+static bool CmDirExists(const char *path)
+{
+    if (!path || !path[0]) return false;
+#ifdef _WIN32
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY);
+#else
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
+}
+
+static bool CmIsProjectRoot(const char *dir)
+{
+    char cmake_path[SOE_CM_PATH_MAX];
+    char cfg_path[SOE_CM_PATH_MAX];
+    if (!CmJoinPath(cmake_path, sizeof(cmake_path), dir, "CMakeLists.txt")) return false;
+    if (!CmJoinPath(cfg_path, sizeof(cfg_path), dir, "recomp/bank00.cfg")) return false;
+    return CmFileExists(cmake_path) && CmFileExists(cfg_path);
+}
+
+static void CmResolveLayout(void)
+{
+    s_project_root_dir[0] = '\0';
+    snprintf(s_primary_soundtracks_dir, sizeof(s_primary_soundtracks_dir), "soundtracks");
+    s_secondary_soundtracks_dir[0] = '\0';
+
+#ifdef __ANDROID__
+    return;
+#else
+    /* When launched from <ProjectRoot>/build/ (e.g., Windows/Linux Setup Pack after
+     * Generate & Rebuild) or <ProjectRoot>/build/<Config>/, soundtracks/ lives at
+     * <ProjectRoot>/soundtracks/ alongside the launcher and README. Also scan local
+     * soundtracks/ in the build directory if it already exists. */
+    if (!CmIsProjectRoot(".")) {
+        const char *candidates[2] = { "..", "../.." };
+        for (int i = 0; i < 2; i++) {
+            if (CmIsProjectRoot(candidates[i])) {
+                snprintf(s_project_root_dir, sizeof(s_project_root_dir), "%s", candidates[i]);
+                CmNormalizeSeparators(s_project_root_dir);
+                CmJoinPath(s_primary_soundtracks_dir, sizeof(s_primary_soundtracks_dir),
+                           s_project_root_dir, "soundtracks");
+                if (CmDirExists("soundtracks")) {
+                    snprintf(s_secondary_soundtracks_dir, sizeof(s_secondary_soundtracks_dir),
+                             "soundtracks");
+                }
+                return;
+            }
+        }
+    } else {
+        snprintf(s_project_root_dir, sizeof(s_project_root_dir), ".");
+        return;
+    }
+
+    /* Fallback if CWD was not anchored to the executable directory (e.g. --config). */
+    char exe_dir[SOE_CM_PATH_MAX];
+    if (snesrecomp_exe_dir_path("", exe_dir, sizeof(exe_dir))) {
+        CmStripTrailingSeps(exe_dir);
+        CmNormalizeSeparators(exe_dir);
+        if (!CmIsProjectRoot(exe_dir)) {
+            char parent1[SOE_CM_PATH_MAX];
+            char parent2[SOE_CM_PATH_MAX];
+            const char *found_root = NULL;
+            if (CmParentDir(exe_dir, parent1, sizeof(parent1))) {
+                if (CmIsProjectRoot(parent1)) {
+                    found_root = parent1;
+                } else if (CmParentDir(parent1, parent2, sizeof(parent2)) &&
+                           CmIsProjectRoot(parent2)) {
+                    found_root = parent2;
+                }
+            }
+            if (found_root) {
+                snprintf(s_project_root_dir, sizeof(s_project_root_dir), "%s", found_root);
+                CmNormalizeSeparators(s_project_root_dir);
+                CmJoinPath(s_primary_soundtracks_dir, sizeof(s_primary_soundtracks_dir),
+                           s_project_root_dir, "soundtracks");
+                char exe_st[SOE_CM_PATH_MAX];
+                if (CmJoinPath(exe_st, sizeof(exe_st), exe_dir, "soundtracks") &&
+                    CmDirExists(exe_st)) {
+                    snprintf(s_secondary_soundtracks_dir, sizeof(s_secondary_soundtracks_dir),
+                             "%s", exe_st);
+                }
+                return;
+            }
+        }
+        if (!CmDirExists("soundtracks")) {
+            char exe_st[SOE_CM_PATH_MAX];
+            if (CmJoinPath(exe_st, sizeof(exe_st), exe_dir, "soundtracks") &&
+                CmDirExists(exe_st)) {
+                snprintf(s_primary_soundtracks_dir, sizeof(s_primary_soundtracks_dir),
+                         "%s", exe_st);
+            }
+        }
+    }
+#endif
+}
+
+static void CmLoadPackJsonDir(SoeSoundtrackPack *pack, const char *dir_path)
+{
+    if (!pack || !dir_path || !dir_path[0]) return;
+    char json_path[SOE_CM_PATH_MAX];
+    if (!CmJoinPath(json_path, sizeof(json_path), dir_path, "pack.json")) return;
 
     FILE *f = fopen(json_path, "rb");
     if (!f) return;
@@ -702,162 +913,180 @@ static void CmLoadPackJson(SoeSoundtrackPack *pack)
 
 /* ── Auto-Generated TRACKLIST.txt and README.txt ────────────────────────────── */
 
-static void CmWriteGuideFiles(void)
+static void CmWriteGuideFilesToDir(const char *dir)
 {
-    CmMkdir("soundtracks");
+    if (!dir || !dir[0]) return;
+    CmMkdir(dir);
 
-    /* 1. Always keep soundtracks/TRACKLIST.txt fresh */
-    FILE *tf = fopen("soundtracks/TRACKLIST.txt", "w");
-    if (tf) {
-        fprintf(tf,
-            "========================================================================\n"
-            "  EVERTOPIA - COMPLETE TRACKLIST (69 Playable SNES Tracks)\n"
-            "========================================================================\n"
-            "\n"
-            "How to use:\n"
-            "  Rename any audio file (.flac, .ogg, .wav, .pcm, or .mp3) so it starts\n"
-            "  with the Dec ID (e.g. \"21.mp3\" or \"21 - Main Title.flac\") or Hex ID\n"
-            "  (e.g. \"0x15.ogg\"), and drop it into soundtracks/ or a subfolder pack!\n"
-            "\n"
-            "Community track titles via SNESmusic.org (SquareTex & YK);\n"
-            "original score by Jeremy Soule. IDs match Secret of Evermore (USA) ROM.\n"
-            "\n"
-            "Dec | Hex  | Loop     | Track Title                  | Example Filename\n"
-            "----+------+----------+------------------------------+-----------------------------\n");
-        for (int i = 0; i < kSoeTrackCount; i++) {
-            const SoeTrackInfo *t = &kSoeTracks[i];
-            char safe[96];
-            SoeSanitizeFilename(t->title, safe, sizeof(safe));
-            fprintf(tf, "%02u  | 0x%02X | %-8s | %-28s | %02u - %s.flac\n",
-                    (unsigned)t->song_id,
-                    (unsigned)t->song_id,
-                    t->default_loop ? "Loop" : "One-Shot",
-                    t->title,
-                    (unsigned)t->song_id,
-                    safe);
+    char tracklist_path[SOE_CM_PATH_MAX];
+    char readme_path[SOE_CM_PATH_MAX];
+
+    /* 1. Always keep TRACKLIST.txt fresh */
+    if (CmJoinPath(tracklist_path, sizeof(tracklist_path), dir, "TRACKLIST.txt")) {
+        FILE *tf = fopen(tracklist_path, "w");
+        if (tf) {
+            fprintf(tf,
+                "========================================================================\n"
+                "  EVERTOPIA - COMPLETE TRACKLIST (69 Playable SNES Tracks)\n"
+                "========================================================================\n"
+                "\n"
+                "How to use:\n"
+                "  Rename any audio file (.flac, .ogg, .wav, .pcm, or .mp3) so it starts\n"
+                "  with the Dec ID (e.g. \"21.mp3\" or \"21 - Main Title.flac\") or Hex ID\n"
+                "  (e.g. \"0x15.ogg\"), and drop it into soundtracks/ or a subfolder pack!\n"
+                "\n"
+                "Community track titles via SNESmusic.org (SquareTex & YK);\n"
+                "original score by Jeremy Soule. IDs match Secret of Evermore (USA) ROM.\n"
+                "\n"
+                "Dec | Hex  | Loop     | Track Title                  | Example Filename\n"
+                "----+------+----------+------------------------------+-----------------------------\n");
+            for (int i = 0; i < kSoeTrackCount; i++) {
+                const SoeTrackInfo *t = &kSoeTracks[i];
+                char safe[96];
+                SoeSanitizeFilename(t->title, safe, sizeof(safe));
+                fprintf(tf, "%02u  | 0x%02X | %-8s | %-28s | %02u - %s.flac\n",
+                        (unsigned)t->song_id,
+                        (unsigned)t->song_id,
+                        t->default_loop ? "Loop" : "One-Shot",
+                        t->title,
+                        (unsigned)t->song_id,
+                        safe);
+            }
+            fprintf(tf,
+                "\n"
+                "Note: Track ID 39 (0x27) is an unused silent slot in the original ROM.\n"
+                "Note: The Title Screen plays Track 00 (0x00, Machinery) and Track 36 (0x24,\n"
+                "      Staff Roll) during the attract demo; the File Select Menu & Name Entry\n"
+                "      plays Track 21 (0x15). SNESmusic.org lists a separate \"02 Menu\" track,\n"
+                "      but the retail ROM uses one song slot (21 / 0x15) for File Select.\n"
+                "Note: Track 37 (0x25) is used for both A Boy and His Dog (Podunk 1995) and\n"
+                "      Nobilia's Quiet Plaza.\n");
+            fclose(tf);
         }
-        fprintf(tf,
-            "\n"
-            "Note: Track ID 39 (0x27) is an unused silent slot in the original ROM.\n"
-            "Note: Track 21 (0x15) is used for both Main Title and the File Select Menu.\n"
-            "Note: Track 37 (0x25) is used for both A Boy and His Dog (Podunk 1995) and\n"
-            "      Nobilia's Quiet Plaza.\n");
-        fclose(tf);
     }
 
-    /* 2. Auto-generate soundtracks/README.txt */
-    FILE *rf = fopen("soundtracks/README.txt", "w");
-    if (rf) {
-        fprintf(rf,
-            "====================================================\n"
-            "  EVERTOPIA - CUSTOM SOUNDTRACK GUIDE\n"
-            "====================================================\n"
-            "\n"
-            "Want to replace one song, a few songs, or the whole\n"
-            "soundtrack? You don't need to convert files or edit\n"
-            "configs. Just drop your audio files in this folder.\n"
-            "\n"
-            "--- QUICK START (THE 30-SECOND VERSION) ------------\n"
-            "\n"
-            "1. Open TRACKLIST.txt in this folder to find the\n"
-            "   number of the song you want to replace.\n"
-            "   (Example: 21 = Main Title, 08 = Southern Jungle)\n"
-            "\n"
-            "2. Rename your audio file so it starts with that\n"
-            "   number. Anything after the number is optional:\n"
-            "     - 21.mp3                  (works!)\n"
-            "     - 21_Main_Title.flac      (works!)\n"
-            "     - 21 - Cool Remix.ogg     (works!)\n"
-            "     - 0x15.wav                (works!)\n"
-            "     - Main Title.mp3          (works!)\n"
-            "\n"
-            "3. Drop the file into this folder and launch the\n"
-            "   game. Any song you don't replace will keep\n"
-            "   playing the original SNES music automatically,\n"
-            "   and all SNES sound effects stay intact!\n"
-            "\n"
-            "Supported formats: .flac, .ogg, .wav, .pcm, .mp3\n"
-            "(If you put two formats of the same track number in\n"
-            "here, the game picks the highest quality:\n"
-            "FLAC -> OGG -> WAV -> PCM (MSU-1) -> MP3.)\n"
-            "\n"
-            "Tip: Custom songs are often louder than SNES audio.\n"
-            "If a track is too loud or too quiet, adjust the\n"
-            "\"Custom Music Volume\" slider in the in-game menu:\n"
-            "  Audio Options -> Custom Music Volume\n"
-            "\n"
-            "--- MULTIPLE SOUNDTRACK PACKS (OPTIONAL) -----------\n"
-            "\n"
-            "Want to keep more than one soundtrack installed and\n"
-            "switch between them in-game?\n"
-            "\n"
-            "Just put each soundtrack in its own subfolder:\n"
-            "  soundtracks/\n"
-            "    Orchestral/\n"
-            "      21 - Main Title.flac\n"
-            "      08 - Southern Jungle.flac\n"
-            "    Chiptune_Remix/\n"
-            "      08.ogg\n"
-            "\n"
-            "Then pick your active pack under:\n"
-            "  In-Game Menu -> Audio Options -> Soundtrack Pack\n"
-            "\n"
-            "You can switch packs, click Rescan Packs, or go back\n"
-            "to Original (SPC) live without restarting the game.\n"
-            "\n"
-            "--- ADVANCED: CUSTOM LOOP POINTS (OPTIONAL) --------\n"
-            "\n"
-            "By default, custom songs loop cleanly from the end\n"
-            "back to the beginning (short fanfares play once).\n"
-            "If your track has an intro you only want to play\n"
-            "once, you have three options:\n"
-            "\n"
-            "1. Audio Tags (OGG / FLAC):\n"
-            "   The game automatically reads standard LOOPSTART\n"
-            "   and LOOPLENGTH (or LOOPEND) metadata tags in\n"
-            "   PCM sample frames.\n"
-            "\n"
-            "2. SNES MSU-1 (.pcm):\n"
-            "   Standard MSU-1 .pcm files (44.1 kHz stereo PCM\n"
-            "   with the 8-byte MSU1 loop header) work natively!\n"
-            "\n"
-            "3. pack.json (Any Format):\n"
-            "   Drop an optional pack.json file into your pack\n"
-            "   folder to set loop points or per-track volume:\n"
-            "\n"
-            "   {\n"
-            "     \"08\": {\n"
-            "       \"loop\": true,\n"
-            "       \"loop_start\": 4.25,\n"
-            "       \"loop_end\": 128.5,\n"
-            "       \"gain_db\": -3.0\n"
-            "     }\n"
-            "   }\n"
-            "\n"
-            "   (loop_start / loop_end accept seconds like 4.25\n"
-            "   or exact PCM sample frame counts.)\n"
-            "\n"
-            "That's it! If a file is broken or unreadable, the\n"
-            "game won't crash -- it logs a warning and falls\n"
-            "back to the original SNES track automatically.\n");
-        fclose(rf);
+    /* 2. Auto-generate README.txt */
+    if (CmJoinPath(readme_path, sizeof(readme_path), dir, "README.txt")) {
+        FILE *rf = fopen(readme_path, "w");
+        if (rf) {
+            fprintf(rf,
+                "====================================================\n"
+                "  EVERTOPIA - CUSTOM SOUNDTRACK GUIDE\n"
+                "====================================================\n"
+                "\n"
+                "Want to replace one song, a few songs, or the whole\n"
+                "soundtrack? You don't need to convert files or edit\n"
+                "configs. Just drop your audio files in this folder\n"
+                "(located in the main Evertopia folder alongside\n"
+                "Configs/ and the launcher/README).\n"
+                "\n"
+                "--- QUICK START (THE 30-SECOND VERSION) ------------\n"
+                "\n"
+                "1. Open TRACKLIST.txt in this folder to find the\n"
+                "   number of the song you want to replace.\n"
+                "   (Example: 21 = Main Title, 08 = Southern Jungle)\n"
+                "\n"
+                "2. Rename your audio file so it starts with that\n"
+                "   number. Anything after the number is optional:\n"
+                "     - 21.mp3                  (works!)\n"
+                "     - 21_Main_Title.flac      (works!)\n"
+                "     - 21 - Cool Remix.ogg     (works!)\n"
+                "     - 0x15.wav                (works!)\n"
+                "     - Main Title.mp3          (works!)\n"
+                "\n"
+                "3. Drop the file into this folder and launch the\n"
+                "   game. Any song you don't replace will keep\n"
+                "   playing the original SNES music automatically,\n"
+                "   and all SNES sound effects stay intact!\n"
+                "\n"
+                "Supported formats: .flac, .ogg, .wav, .pcm, .mp3\n"
+                "(If you put two formats of the same track number in\n"
+                "here, the game picks the highest quality:\n"
+                "FLAC -> OGG -> WAV -> PCM (MSU-1) -> MP3.)\n"
+                "\n"
+                "Tip: Custom songs are often louder than SNES audio.\n"
+                "If a track is too loud or too quiet, adjust the\n"
+                "\"Custom Music Volume\" slider in the in-game menu:\n"
+                "  Audio Options -> Custom Music Volume\n"
+                "\n"
+                "--- MULTIPLE SOUNDTRACK PACKS (OPTIONAL) -----------\n"
+                "\n"
+                "Want to keep more than one soundtrack installed and\n"
+                "switch between them in-game?\n"
+                "\n"
+                "Just put each soundtrack in its own subfolder:\n"
+                "  soundtracks/\n"
+                "    Orchestral/\n"
+                "      21 - Main Title.flac\n"
+                "      08 - Southern Jungle.flac\n"
+                "    Chiptune_Remix/\n"
+                "      08.ogg\n"
+                "\n"
+                "Then pick your active pack under:\n"
+                "  In-Game Menu -> Audio Options -> Soundtrack Pack\n"
+                "\n"
+                "You can switch packs, click Rescan Packs, or go back\n"
+                "to Original (SPC) live without restarting the game.\n"
+                "\n"
+                "--- ADVANCED: CUSTOM LOOP POINTS (OPTIONAL) --------\n"
+                "\n"
+                "By default, custom songs loop cleanly from the end\n"
+                "back to the beginning (short fanfares play once).\n"
+                "If your track has an intro you only want to play\n"
+                "once, you have three options:\n"
+                "\n"
+                "1. Audio Tags (OGG / FLAC):\n"
+                "   The game automatically reads standard LOOPSTART\n"
+                "   and LOOPLENGTH (or LOOPEND) metadata tags in\n"
+                "   PCM sample frames.\n"
+                "\n"
+                "2. SNES MSU-1 (.pcm):\n"
+                "   Standard MSU-1 .pcm files (44.1 kHz stereo PCM\n"
+                "   with the 8-byte MSU1 loop header) work natively!\n"
+                "\n"
+                "3. pack.json (Any Format):\n"
+                "   Drop an optional pack.json file into your pack\n"
+                "   folder to set loop points or per-track volume:\n"
+                "\n"
+                "   {\n"
+                "     \"08\": {\n"
+                "       \"loop\": true,\n"
+                "       \"loop_start\": 4.25,\n"
+                "       \"loop_end\": 128.5,\n"
+                "       \"gain_db\": -3.0\n"
+                "     }\n"
+                "   }\n"
+                "\n"
+                "   (loop_start / loop_end accept seconds like 4.25\n"
+                "   or exact PCM sample frame counts.)\n"
+                "\n"
+                "That's it! If a file is broken or unreadable, the\n"
+                "game won't crash -- it logs a warning and falls\n"
+                "back to the original SNES track automatically.\n");
+            fclose(rf);
+        }
+    }
+}
+
+static void CmWriteGuideFiles(void)
+{
+    CmWriteGuideFilesToDir(s_primary_soundtracks_dir);
+    if (s_secondary_soundtracks_dir[0] &&
+        strcmp(s_secondary_soundtracks_dir, s_primary_soundtracks_dir) != 0 &&
+        CmDirExists(s_secondary_soundtracks_dir)) {
+        CmWriteGuideFilesToDir(s_secondary_soundtracks_dir);
     }
 }
 
 /* ── Directory & Pack Scanner ───────────────────────────────────────────────── */
 
-static void CmScanPackDir(SoeSoundtrackPack *pack)
+static void CmScanAudioDirIntoPack(SoeSoundtrackPack *pack, const char *dir_path)
 {
-    if (!pack || !pack->dir_path[0]) return;
-    memset(pack->slots, 0, sizeof(pack->slots));
-    pack->track_count = 0;
-
-    /* Load optional pack.json first so overrides attach cleanly */
-    CmLoadPackJson(pack);
+    if (!pack || !dir_path || !dir_path[0]) return;
 
 #ifdef _WIN32
-    char pattern[SOE_CM_PATH_MAX + 8];
-    snprintf(pattern, sizeof(pattern), "%s\\*", pack->dir_path);
+    char pattern[SOE_CM_PATH_MAX];
+    if (!CmJoinPath(pattern, sizeof(pattern), dir_path, "*")) return;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pattern, &fd);
     if (h != INVALID_HANDLE_VALUE) {
@@ -869,6 +1098,9 @@ static void CmScanPackDir(SoeSoundtrackPack *pack)
             int sid = CmMatchTrackKey(fd.cFileName, stem_len, fmt);
             if (sid < 0 || sid >= SOE_CM_MAX_SONGS) continue;
 
+            char full[SOE_CM_PATH_MAX];
+            if (!CmJoinPath(full, sizeof(full), dir_path, fd.cFileName)) continue;
+
             SoePackTrackSlot *slot = &pack->slots[sid];
             if (slot->fmt == SOE_AUDIO_FMT_NONE) {
                 pack->track_count++;
@@ -876,19 +1108,19 @@ static void CmScanPackDir(SoeSoundtrackPack *pack)
             if ((int)fmt > (int)slot->fmt) {
                 slot->fmt = fmt;
                 slot->failed = false;
-                snprintf(slot->path, sizeof(slot->path), "%s/%s", pack->dir_path, fd.cFileName);
+                snprintf(slot->path, sizeof(slot->path), "%s", full);
             }
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
 #else
-    DIR *d = opendir(pack->dir_path);
+    DIR *d = opendir(dir_path);
     if (d) {
         struct dirent *ent;
         while ((ent = readdir(d)) != NULL) {
             if (ent->d_name[0] == '.') continue;
-            char full[SOE_CM_PATH_MAX + 260];
-            snprintf(full, sizeof(full), "%s/%s", pack->dir_path, ent->d_name);
+            char full[SOE_CM_PATH_MAX];
+            if (!CmJoinPath(full, sizeof(full), dir_path, ent->d_name)) continue;
             struct stat st;
             if (stat(full, &st) != 0 || S_ISDIR(st.st_mode)) continue;
 
@@ -905,7 +1137,7 @@ static void CmScanPackDir(SoeSoundtrackPack *pack)
             if ((int)fmt > (int)slot->fmt) {
                 slot->fmt = fmt;
                 slot->failed = false;
-                snprintf(slot->path, sizeof(slot->path), "%.250s/%.250s", pack->dir_path, ent->d_name);
+                snprintf(slot->path, sizeof(slot->path), "%s", full);
             }
         }
         closedir(d);
@@ -913,17 +1145,69 @@ static void CmScanPackDir(SoeSoundtrackPack *pack)
 #endif
 }
 
+static void CmScanPackDir(SoeSoundtrackPack *pack)
+{
+    if (!pack || !pack->dir_path[0]) return;
+    memset(pack->slots, 0, sizeof(pack->slots));
+    pack->track_count = 0;
+
+    /* Load optional pack.json first so overrides attach cleanly */
+    CmLoadPackJsonDir(pack, pack->dir_path);
+    if (pack->extra_dir_path[0]) {
+        CmLoadPackJsonDir(pack, pack->extra_dir_path);
+    }
+
+    CmScanAudioDirIntoPack(pack, pack->dir_path);
+    if (pack->extra_dir_path[0]) {
+        CmScanAudioDirIntoPack(pack, pack->extra_dir_path);
+    }
+}
+
+typedef struct {
+    char name[SOE_CM_NAME_MAX];
+    char primary_dir[SOE_CM_PATH_MAX];
+    char extra_dir[SOE_CM_PATH_MAX];
+} CmSubdirEntry;
+
 static int CmCompareSubdirNames(const void *a, const void *b)
 {
-    return CmStrCaseCmp((const char *)a, (const char *)b);
+    const CmSubdirEntry *ea = (const CmSubdirEntry *)a;
+    const CmSubdirEntry *eb = (const CmSubdirEntry *)b;
+    return CmStrCaseCmp(ea->name, eb->name);
 }
 
 /* ── Config Persistence (Configs/soe_audio.cfg) ─────────────────────────────── */
 
+static void CmGetConfigDirs(char *out_dir, size_t dir_sz, char *out_file, size_t file_sz)
+{
+    if (s_project_root_dir[0] != '\0' && strcmp(s_project_root_dir, ".") != 0) {
+        char local_cfg[SOE_CM_PATH_MAX];
+        if (CmJoinPath(local_cfg, sizeof(local_cfg), "Configs", "soe_audio.cfg") &&
+            CmFileExists(local_cfg)) {
+            snprintf(out_dir, dir_sz, "Configs");
+            snprintf(out_file, file_sz, "%s", local_cfg);
+            return;
+        }
+        char root_cfg_dir[SOE_CM_PATH_MAX];
+        if (CmJoinPath(root_cfg_dir, sizeof(root_cfg_dir), s_project_root_dir, "Configs") &&
+            CmJoinPath(out_file, file_sz, root_cfg_dir, "soe_audio.cfg")) {
+            snprintf(out_dir, dir_sz, "%s", root_cfg_dir);
+            return;
+        }
+    }
+    snprintf(out_dir, dir_sz, "Configs");
+    CmJoinPath(out_file, file_sz, "Configs", "soe_audio.cfg");
+}
+
 static void CmSaveConfig(void)
 {
-    CmMkdir("Configs");
-    FILE *f = fopen("Configs/soe_audio.cfg", "w");
+    CmResolveLayout();
+    char cfg_dir[SOE_CM_PATH_MAX];
+    char cfg_file[SOE_CM_PATH_MAX];
+    CmGetConfigDirs(cfg_dir, sizeof(cfg_dir), cfg_file, sizeof(cfg_file));
+
+    CmMkdir(cfg_dir);
+    FILE *f = fopen(cfg_file, "w");
     if (!f) return;
     const char *pack_name = "Default";
     if (s_active_pack_idx >= 0 && s_active_pack_idx < s_pack_count) {
@@ -938,7 +1222,12 @@ static void CmSaveConfig(void)
 
 static void CmLoadConfig(void)
 {
-    FILE *f = fopen("Configs/soe_audio.cfg", "r");
+    CmResolveLayout();
+    char cfg_dir[SOE_CM_PATH_MAX];
+    char cfg_file[SOE_CM_PATH_MAX];
+    CmGetConfigDirs(cfg_dir, sizeof(cfg_dir), cfg_file, sizeof(cfg_file));
+
+    FILE *f = fopen(cfg_file, "r");
     if (!f) {
         CmSaveConfig();
         return;
@@ -1502,8 +1791,85 @@ static void CmSendDecoderPlay(uint8_t song_id, uint32_t pack_rev, const SoePackT
 
 /* ── Public API: Lifecycle, Rescan & Settings ───────────────────────────────── */
 
+static void CmCollectSubdirs(const char *root_dir,
+                             CmSubdirEntry *entries,
+                             int *inout_count,
+                             int max_entries)
+{
+    if (!root_dir || !root_dir[0] || !entries || !inout_count || max_entries <= 0) return;
+
+#ifdef _WIN32
+    char pattern[SOE_CM_PATH_MAX];
+    if (!CmJoinPath(pattern, sizeof(pattern), root_dir, "*")) return;
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            if (fd.cFileName[0] == '.') continue;
+
+            char full[SOE_CM_PATH_MAX];
+            if (!CmJoinPath(full, sizeof(full), root_dir, fd.cFileName)) continue;
+
+            int match = -1;
+            for (int k = 0; k < *inout_count; k++) {
+                if (CmStrCaseCmp(entries[k].name, fd.cFileName) == 0) {
+                    match = k;
+                    break;
+                }
+            }
+            if (match >= 0) {
+                if (!entries[match].extra_dir[0] &&
+                    strcmp(entries[match].primary_dir, full) != 0) {
+                    snprintf(entries[match].extra_dir, sizeof(entries[match].extra_dir), "%s", full);
+                }
+            } else if (*inout_count < max_entries) {
+                CmSubdirEntry *e = &entries[(*inout_count)++];
+                memset(e, 0, sizeof(*e));
+                snprintf(e->name, sizeof(e->name), "%s", fd.cFileName);
+                snprintf(e->primary_dir, sizeof(e->primary_dir), "%s", full);
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR *d = opendir(root_dir);
+    if (d) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') continue;
+            char full[SOE_CM_PATH_MAX];
+            if (!CmJoinPath(full, sizeof(full), root_dir, ent->d_name)) continue;
+            struct stat st;
+            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                int match = -1;
+                for (int k = 0; k < *inout_count; k++) {
+                    if (CmStrCaseCmp(entries[k].name, ent->d_name) == 0) {
+                        match = k;
+                        break;
+                    }
+                }
+                if (match >= 0) {
+                    if (!entries[match].extra_dir[0] &&
+                        strcmp(entries[match].primary_dir, full) != 0) {
+                        snprintf(entries[match].extra_dir, sizeof(entries[match].extra_dir), "%s", full);
+                    }
+                } else if (*inout_count < max_entries) {
+                    CmSubdirEntry *e = &entries[(*inout_count)++];
+                    memset(e, 0, sizeof(*e));
+                    snprintf(e->name, sizeof(e->name), "%s", ent->d_name);
+                    snprintf(e->primary_dir, sizeof(e->primary_dir), "%s", full);
+                }
+            }
+        }
+        closedir(d);
+    }
+#endif
+}
+
 int SoeCustomMusicRescan(void)
 {
+    CmResolveLayout();
     CmWriteGuideFiles();
 
     char prev_name[SOE_CM_NAME_MAX];
@@ -1521,7 +1887,12 @@ int SoeCustomMusicRescan(void)
         memset(p, 0, sizeof(*p));
         snprintf(p->id_name, sizeof(p->id_name), "Default");
         snprintf(p->display_name, sizeof(p->display_name), "Default (soundtracks/)");
-        snprintf(p->dir_path, sizeof(p->dir_path), "soundtracks");
+        snprintf(p->dir_path, sizeof(p->dir_path), "%s", s_primary_soundtracks_dir);
+        if (s_secondary_soundtracks_dir[0] &&
+            strcmp(s_secondary_soundtracks_dir, s_primary_soundtracks_dir) != 0) {
+            snprintf(p->extra_dir_path, sizeof(p->extra_dir_path), "%s",
+                     s_secondary_soundtracks_dir);
+        }
         CmScanPackDir(p);
     }
 
@@ -1535,53 +1906,33 @@ int SoeCustomMusicRescan(void)
         p->track_count = 0;
     }
 
-    /* Index 2+: Subfolder packs inside soundtracks/<PackName>/ */
-    char subdirs[SOE_CM_MAX_PACKS][SOE_CM_NAME_MAX];
+    /* Index 2+: Subfolder packs inside soundtracks/<PackName>/ (root & optional build dir) */
+    CmSubdirEntry *entries = (CmSubdirEntry *)calloc((size_t)SOE_CM_MAX_PACKS, sizeof(CmSubdirEntry));
     int subdir_count = 0;
-
-#ifdef _WIN32
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA("soundtracks\\*", &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-            if (fd.cFileName[0] == '.') continue;
-            if (subdir_count < SOE_CM_MAX_PACKS - 2) {
-                snprintf(subdirs[subdir_count++], SOE_CM_NAME_MAX, "%s", fd.cFileName);
-            }
-        } while (FindNextFileA(h, &fd));
-        FindClose(h);
-    }
-#else
-    DIR *d = opendir("soundtracks");
-    if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-            if (ent->d_name[0] == '.') continue;
-            char full[SOE_CM_PATH_MAX];
-            snprintf(full, sizeof(full), "soundtracks/%s", ent->d_name);
-            struct stat st;
-            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
-                if (subdir_count < SOE_CM_MAX_PACKS - 2) {
-                    snprintf(subdirs[subdir_count++], SOE_CM_NAME_MAX, "%.90s", ent->d_name);
-                }
-            }
+    if (entries) {
+        CmCollectSubdirs(s_primary_soundtracks_dir, entries, &subdir_count, SOE_CM_MAX_PACKS - 2);
+        if (s_secondary_soundtracks_dir[0] &&
+            strcmp(s_secondary_soundtracks_dir, s_primary_soundtracks_dir) != 0) {
+            CmCollectSubdirs(s_secondary_soundtracks_dir, entries, &subdir_count,
+                             SOE_CM_MAX_PACKS - 2);
         }
-        closedir(d);
-    }
-#endif
 
-    if (subdir_count > 1) {
-        qsort(subdirs, (size_t)subdir_count, sizeof(subdirs[0]), CmCompareSubdirNames);
-    }
+        if (subdir_count > 1) {
+            qsort(entries, (size_t)subdir_count, sizeof(entries[0]), CmCompareSubdirNames);
+        }
 
-    for (int i = 0; i < subdir_count && s_pack_count < SOE_CM_MAX_PACKS; i++) {
-        SoeSoundtrackPack *p = &s_packs[s_pack_count++];
-        memset(p, 0, sizeof(*p));
-        snprintf(p->id_name, sizeof(p->id_name), "%.90s", subdirs[i]);
-        snprintf(p->display_name, sizeof(p->display_name), "%.90s", subdirs[i]);
-        snprintf(p->dir_path, sizeof(p->dir_path), "soundtracks/%.90s", subdirs[i]);
-        CmScanPackDir(p);
+        for (int i = 0; i < subdir_count && s_pack_count < SOE_CM_MAX_PACKS; i++) {
+            SoeSoundtrackPack *p = &s_packs[s_pack_count++];
+            memset(p, 0, sizeof(*p));
+            snprintf(p->id_name, sizeof(p->id_name), "%s", entries[i].name);
+            snprintf(p->display_name, sizeof(p->display_name), "%s", entries[i].name);
+            snprintf(p->dir_path, sizeof(p->dir_path), "%s", entries[i].primary_dir);
+            if (entries[i].extra_dir[0]) {
+                snprintf(p->extra_dir_path, sizeof(p->extra_dir_path), "%s", entries[i].extra_dir);
+            }
+            CmScanPackDir(p);
+        }
+        free(entries);
     }
 
     /* Restore previously selected pack by name if still present */
@@ -1593,13 +1944,25 @@ int SoeCustomMusicRescan(void)
         }
     }
 
+    /* If Default is selected and has 0 loose tracks, auto-select the first populated
+     * subfolder pack so drop-in soundtracks/<PackName>/ packs work immediately. */
+    if (s_active_pack_idx == 0 && s_packs[0].track_count == 0) {
+        for (int i = 2; i < s_pack_count; i++) {
+            if (s_packs[i].track_count > 0) {
+                s_active_pack_idx = i;
+                break;
+            }
+        }
+    }
+
     s_pack_revision++;
     CmAtomicStoreI32(&s_decoder_failed_song, -1);
 
     int active_tracks = (s_active_pack_idx >= 0 && s_active_pack_idx < s_pack_count)
                         ? s_packs[s_active_pack_idx].track_count : 0;
-    fprintf(stderr, "[CustomMusic] Scanned soundtracks/: %d pack(s) available, active='%s' (%d custom tracks)\n",
-            s_pack_count, s_packs[s_active_pack_idx].display_name, active_tracks);
+    fprintf(stderr, "[CustomMusic] Scanned '%s': %d pack(s) available, active='%s' (%d custom tracks)\n",
+            s_primary_soundtracks_dir, s_pack_count,
+            s_packs[s_active_pack_idx].display_name, active_tracks);
     return active_tracks;
 }
 

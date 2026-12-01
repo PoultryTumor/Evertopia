@@ -14,18 +14,19 @@ Evertopia automatically isolates background music from the SNES SPC700 sound chi
 
 ### Quick Start (30-Second Setup)
 
-When you launch Evertopia, it automatically creates a `soundtracks/` folder right next to the app with two helpful files inside: **`README.txt`** and **`TRACKLIST.txt`**.
+When you launch Evertopia, it automatically creates a `soundtracks/` folder (inside your main extracted Evertopia folder on Setup Packs, or right beside the `Evertopia` binary on standalone builds) with **`README.txt`** and **`TRACKLIST.txt`** inside:
 
-1. **Find the song number** in `soundtracks/TRACKLIST.txt` (for example, `21` = *Main Title*, `08` = *Southern Jungle*, `16` = *Major Enemy*).
+1. **Find the song number** in `soundtracks/TRACKLIST.txt` (common examples: **`00`** = *Machinery* / opening scroll & lightning Title Screen, **`36`** = *Staff Roll* / attract demo & credits, **`21`** = *Main Title* / File Select & Name Entry, **`08`** = *Southern Jungle*, **`16`** = *Major Enemy*).
 2. **Rename your audio file so it starts with that number** — anything after the number is optional:
-   - `21.mp3` *(works!)*
-   - `21 - Main Title.flac` *(works!)*
+   - `00.mp3` *(replaces the opening mechanical/Title Screen track!)*
+   - `21 - Main Title.flac` *(or `File Select Menu.wav` — replaces File Select & Name Entry!)*
    - `08_Southern_Jungle.ogg` *(works!)*
    - `0x15.wav` *(hex IDs work too!)*
    - `Main Title.flac` *(exact song titles work too!)*
    - `soe_msu-21.pcm` *(SNES MSU-1 `.pcm` files work natively!)*
-3. **Drop the file into `soundtracks/` and play!**
+3. **Drop the file into `soundtracks/` (or a pack subfolder like `soundtracks/MyPack/`) and play!**
    - Any track you don't replace automatically keeps playing the original SNES music — partial packs work out of the box.
+   - If you place tracks inside a subfolder pack without loose files in `soundtracks/`, Evertopia **automatically activates the first populated subfolder pack** on launch.
    - If a file is ever corrupt or unreadable, Evertopia won't crash; it simply logs a warning and falls back to the original SNES track.
 
 **Supported formats:** `.flac`, `.ogg`, `.wav`, `.pcm` (SNES MSU-1), and `.mp3`.
@@ -40,6 +41,7 @@ Want to keep several soundtracks installed and flip between them mid-game? Just 
 ```text
 soundtracks/
 ├── Orchestral/
+│   ├── 00 - Machinery.flac
 │   ├── 21 - Main Title.flac
 │   └── 08 - Southern Jungle.flac
 └── Chiptune_Remix/
@@ -51,10 +53,10 @@ Open the in-game menu (`F1` / `Esc` / `LT`) → **Audio Options**:
 - **Custom Music Volume:** Independently adjust custom soundtrack loudness without changing SFX volume.
 - **Rescan Soundtrack Packs:** Pick up newly added songs or folders while the game is still running (and refresh `TRACKLIST.txt` + `README.txt`).
 
-You can also preview any original or custom track right inside the **In-Game Jukebox** (Debug Overlay `F2` / `RT` → **Jukebox**), which shows all **69 named tracks** along with whether each track is playing **`[Original SPC]`** or **`[Custom: FLAC/OGG/WAV/PCM/MP3]`**.
+You can also preview any original or custom track right inside the **In-Game Jukebox** (Debug Overlay `F2` / `RT` → **Jukebox**), which shows all **69 named tracks** along with whether each track is playing **`[Original SPC]`** or **`[Custom: FLAC/OGG/WAV/PCM/MP3]`**. When a custom track is active, the Debug HUD song readout displays its decimal ID in green with the format tag (for example, **`00 Machinery [MP3]`**).
 
 ### Where Is `soundtracks/` Located?
-- **Linux & Windows:** Inside your Evertopia folder, right beside the `Evertopia` executable (`Evertopia/soundtracks/`).
+- **Linux & Windows (Setup Pack):** Inside your main extracted Evertopia folder alongside `Configs/`, `README.md`, and the launcher (e.g. `SecretOfEvermore-Evertopia/soundtracks/`). *(Standalone builds and `build/soundtracks/` also work automatically.)*
 - **Android:** Inside Evertopia's accessible app folder: `Android/data/com.evertopia.app/files/soundtracks/` (accessible via USB or Android file managers — no root or extra permissions required).
 
 ### Advanced: Custom Loop Points & Per-Track Volume (Optional)
@@ -79,6 +81,15 @@ By default, custom songs loop seamlessly from end to start (and short fanfares l
 ---
 
 ## What's New
+
+### v1.1.3
+- **Custom Soundtrack Setup Pack Detection & Subfolder Auto-Selection Fix (Issues #8 & #5):**
+  - Fixed rebuilt Setup Pack executables running out of `<ProjectRoot>/build/` (or multi-config `<ProjectRoot>/build/<Config>/`) ignoring `<ProjectRoot>/soundtracks/` and `<ProjectRoot>/Configs/soe_audio.cfg` after CWD anchoring, which previously created a stray empty `build/soundtracks/` folder and reported `0 packs, 0 active tracks`.
+  - Automatically resolves and merges both `<ProjectRoot>/soundtracks/` and optional `build/soundtracks/`, auto-activates the first populated subfolder pack on startup/rescan when `Default` has `0` loose tracks (while preserving explicit `Original (SPC)` or user-chosen packs), rescans newly added packs when entering the game after the launcher, and counts non-empty `Default` packs accurately in **Rescan Soundtrack Packs**.
+  - Raised internal path/pack name limits (`SOE_CM_PATH_MAX=1024`, `SOE_CM_NAME_MAX=256`), removed truncating path joins, and normalized Windows `FindFirstFileA` / POSIX directory separators cleanly.
+- **Updated Custom Soundtrack Docs, Aliases & Tracklist Notes:**
+  - Clarified `TRACKLIST.txt` and `README.md` so Title Screen (`00 / 0x00 Machinery`), attract gameplay (`36 / 0x24 Staff Roll`), and File Select Menu & Name Entry (`21 / 0x15`, single retail ROM slot also listed as `Menu` on SNESmusic.org) are crystal clear, and added `File Select Menu` / `File Select` filename matching aliases.
+- **All Platforms Updated (`v1.1.3`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10103`), and Windows x64 Setup Pack.
 
 ### v1.1.2
 - **macOS Auto Renderer Startup Fix (PR #4 by [@Morales5T](https://github.com/Morales5T)):**
