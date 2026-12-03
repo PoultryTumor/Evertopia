@@ -170,6 +170,14 @@ int main(int argc, char** argv) {
     expect(m.s.deadzone[0] == 3,
            "a per-frame hydration does not fight a live slider edit");
 
+    /* ---- disconnected GUID without saved Name shows friendly text ------ */
+    make_model(&m);
+    snprintf(m.s.player_gamepad_guid[0], sizeof(m.s.player_gamepad_guid[0]),
+             "%s", "03008665c82d00002520000014010000");
+    launcher_binds_hydrate_snes_pad_names(&m, pads, 0);
+    expect(strcmp(launcher_model_player_src_label(&m, 0), "No controller connected") == 0,
+           "disconnected unnamed GUID shows 'No controller connected' instead of raw hex");
+
     /* ---- the slider's setter clamps ------------------------------------ */
     launcher_model_set_deadzone(&m, 0, 137);
     expect(m.s.deadzone[0] == 100, "set_deadzone clamps above 100");

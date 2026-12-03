@@ -82,6 +82,13 @@ By default, custom songs loop seamlessly from end to start (and short fanfares l
 
 ## What's New
 
+### v1.1.4
+- **Double EXP (2x) Cheat Added to Debug/Cheat Menu:**
+  - Added a toggleable **Double EXP (2x)** checkbox to the in-game **Debug Tools** cheat menu (`F2` / `RT`), awarding 2x experience to both the Boy and the Dog while enabled and cleanly reverting to normal 1x EXP when unchecked (persisted in `Configs/soe_debug.cfg`).
+- **Menu & Launcher Polish:**
+  - Refined the Debug Tools and Launcher UI, including blue-green checkboxes in Debug Tools, a cleaner debug header without the redundant in-window map ID line, user-friendly disconnected controller text (`No controller connected`) instead of raw GUID hex, and consistent parenthesized extractor labels (`(.PNG)`, `(.MP3)`, `(.WAV)`).
+- **All Platforms Updated (`v1.1.4`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10104`), and Windows x64 Setup Pack.
+
 ### v1.1.3
 - **Custom Soundtrack Setup Pack Detection & Subfolder Auto-Selection Fix (Issues #8 & #5):**
   - Fixed rebuilt Setup Pack executables running out of `<ProjectRoot>/build/` (or multi-config `<ProjectRoot>/build/<Config>/`) ignoring `<ProjectRoot>/soundtracks/` and `<ProjectRoot>/Configs/soe_audio.cfg` after CWD anchoring, which previously created a stray empty `build/soundtracks/` folder and reported `0 packs, 0 active tracks`.

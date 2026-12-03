@@ -4913,13 +4913,13 @@ const char* launcher_model_player_src_label(const LauncherModel* m, int player) 
     player = clampi(player, 0, LNG_MAX_PLAYERS - 1);
     int src = clampi(m->s.player_src[player], 0, 2);
     if (src == 2) {
-        // Never show the generic "Gamepad" placeholder when we have a concrete
-        // pad name (or at least a GUID-backed label filled by sync/hydrate).
+        // Never show the generic "Gamepad" placeholder or raw hex GUID when we
+        // have a concrete pad name; fall back to a friendly disconnected label.
         if (m->player_pad_name[player][0] &&
             strcmp(m->player_pad_name[player], "Gamepad") != 0)
             return m->player_pad_name[player];
         if (m->s.player_gamepad_guid[player][0])
-            return m->s.player_gamepad_guid[player];
+            return "No controller connected";
     }
     // Mouse-capable games split the keyboard source (player 0 only): the label
     // reflects whether mouse-aim is on. Every non-mouse game keeps kSrcNames.

@@ -5208,6 +5208,40 @@ static int np_guess_local_seat(const LauncherModel* m) {
     return 0;
 }
 
+static bool player_pad_is_live(const LauncherModel* m, int p) {
+    if (!m || m->s.player_src[p] != 2 || g_pad_count <= 0) return false;
+    if (m->s.player_gamepad_instance[p]) {
+        for (int i = 0; i < g_pad_count; ++i) {
+            if (g_pads[i].id + 1 == m->s.player_gamepad_instance[p]) return true;
+        }
+    }
+    const char* guid = m->s.player_gamepad_guid[p];
+    if (guid[0]) {
+        for (int i = 0; i < g_pad_count; ++i) {
+            if (g_pads[i].guid[0] && std::strcmp(g_pads[i].guid, guid) == 0) return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+static const char* player_src_display_label(const LauncherModel* m, int p,
+                                            char* buf, size_t cap) {
+    if (!m || !buf || cap == 0) return "";
+    if (m->s.player_src[p] == 2 && !player_pad_is_live(m, p)) {
+        if (m->player_pad_name[p][0] &&
+            std::strcmp(m->player_pad_name[p], "Gamepad") != 0 &&
+            std::strcmp(m->player_pad_name[p], "No controller connected") != 0) {
+            std::snprintf(buf, cap, "%s %s", m->player_pad_name[p],
+                          ui_text("(disconnected)"));
+            return buf;
+        }
+        return ui_text(g_pad_count == 0 ? "No controller connected"
+                                        : "Controller disconnected");
+    }
+    return ui_text(launcher_model_player_src_label(m, p));
+}
+
 void draw_player_panel(LauncherModel* m, const LauncherTheme& th, int p, float w) {
     char id[24];  snprintf(id, sizeof(id), "player%d", p);
     char eb[40];
@@ -5274,8 +5308,10 @@ void draw_player_panel(LauncherModel* m, const LauncherTheme& th, int p, float w
         ImGui::Dummy(ImVec2(0, px(6)));
     }
 
+    char src_buf[128];
+    const char* src_label = player_src_display_label(m, p, src_buf, sizeof(src_buf));
     ImGui::SetNextItemWidth(cw);
-    if (ImGui::BeginCombo("##src", ui_text(launcher_model_player_src_label(m, p)))) {
+    if (ImGui::BeginCombo("##src", src_label)) {
         draw_source_selectables(m, p);
         ImGui::EndCombo();
     }
@@ -5290,8 +5326,11 @@ void draw_player_panel(LauncherModel* m, const LauncherTheme& th, int p, float w
         const float btnh = px(32);
         if (ImGui::Button(ui_text("Configure"), ImVec2(half, btnh))) launcher_model_open_config(m, p);
         ImGui::SameLine(0, gap);
-        const bool on = m->s.player_src[p] != 0;
-        const char* st = ui_text(on ? "connected" : "not assigned");
+        const bool assigned = m->s.player_src[p] != 0;
+        const bool live = (m->s.player_src[p] != 2) || player_pad_is_live(m, p);
+        const bool on = assigned && live;
+        const char* st = ui_text(!assigned ? "not assigned"
+                                 : (live ? "connected" : "not connected"));
         const float sw = px(10) + px(8) + ImGui::CalcTextSize(st).x;
         // center the dot+label within the right half, vertically on the button
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (half - sw) * 0.5f);
@@ -5439,7 +5478,7 @@ void panel_controller_draw(LauncherModel* m, const LauncherTheme* th) {
         const float gap = px(6.0f);
         const float bh = px(32.0f);
         const float bw = availw - bh - gap;
-        if (ImGui::Button(ui_text("Extract Maps to .PNG"), ImVec2(bw, bh))) {
+        if (ImGui::Button(ui_text("Extract Maps to (.PNG)"), ImVec2(bw, bh))) {
             start_map_export(m);
         }
         ImGui::SameLine(0, gap);
@@ -5447,7 +5486,7 @@ void panel_controller_draw(LauncherModel* m, const LauncherTheme* th) {
             open_extract_folder("Extract/MAPS");
         }
         ImGui::Dummy(ImVec2(0, px(6.0f)));
-        if (ImGui::Button(ui_text("Extract Music to .MP3"), ImVec2(bw, bh))) {
+        if (ImGui::Button(ui_text("Extract Music to (.MP3)"), ImVec2(bw, bh))) {
             if (!s_music_export_running.load()) {
                 s_music_export_confirm_open = true;
             }
@@ -5457,7 +5496,7 @@ void panel_controller_draw(LauncherModel* m, const LauncherTheme* th) {
             open_extract_folder("Extract/MUSIC");
         }
         ImGui::Dummy(ImVec2(0, px(6.0f)));
-        if (ImGui::Button(ui_text("Extract SFX to .WAV"), ImVec2(bw, bh))) {
+        if (ImGui::Button(ui_text("Extract SFX to (.WAV)"), ImVec2(bw, bh))) {
             start_sfx_export(m);
         }
         ImGui::SameLine(0, gap);
@@ -7482,8 +7521,9 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
         ImGui::PushStyleColor(ImGuiCol_Text, col(th.accent2));
         ImGui::Text("%s %d", ui_text("CONTROLLER - PLAYER"), p + 1); ImGui::PopStyleColor(); ImGui::Spacing();
         row_label("Input source", th);
+        char csrc_buf[128];
         ImGui::SetNextItemWidth(px(200));
-        if (ImGui::BeginCombo("##csrc", ui_text(launcher_model_player_src_label(m, p)))) {
+        if (ImGui::BeginCombo("##csrc", player_src_display_label(m, p, csrc_buf, sizeof(csrc_buf)))) {
             draw_source_selectables(m, p);
             ImGui::EndCombo();
         }

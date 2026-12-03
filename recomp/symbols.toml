@@ -184,6 +184,13 @@ emit = false
 note = "Running stamina drain; dynamically ROM-patched at $90:82B2 for Infinite Stamina"
 
 [[func]]
+name = "soe_8F_827A"
+addr = "827a"
+bank = 0x8f
+emit = false
+note = "Award enemy EXP to Boy/Dog ($8F:827A); pre-opcode hooked for 2x EXP and Dog Lv39+ fix"
+
+[[func]]
 name = "soe_8C_EA43"
 addr = "ea43"
 bank = 0x8c

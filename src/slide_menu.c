@@ -402,10 +402,11 @@ enum {
     DBG_INF_STAMINA = 2,    /* Toggle infinite stamina / 100% attack bar */
     DBG_ONE_HIT_KO = 3,     /* Toggle One-Hit KO (999 Attack) */
     DBG_WALK_WALLS = 4,     /* Toggle walk through walls (no-clip) */
-    DBG_KEY_TRADE_ITEMS = 5,/* Open Key & Trade Items picker window to the left of Debug Tools */
-    DBG_DOG_FORM = 6,       /* Cycle dog form (with right arrow) */
-    DBG_JUKEBOX = 7,        /* Open Jukebox window to the left of Debug Tools */
-    DBG_WARP = 8,           /* Warp to target map number */
+    DBG_EXP_2X = 5,         /* Toggle Double EXP (2x) */
+    DBG_KEY_TRADE_ITEMS = 6,/* Open Key & Trade Items picker window to the left of Debug Tools */
+    DBG_DOG_FORM = 7,       /* Cycle dog form (with right arrow) */
+    DBG_JUKEBOX = 8,        /* Open Jukebox window to the left of Debug Tools */
+    DBG_WARP = 9,           /* Warp to target map number */
     DBG_TOTAL_COUNT
 };
 
@@ -610,8 +611,55 @@ static bool s_walk_walls_active = false;
 static bool s_inf_hp_active = false;
 static bool s_inf_stamina_active = false;
 static bool s_one_hit_ko_active = false;
+static bool s_exp_2x_active = false;
 static uint16_t s_orig_boy_atk = 0;
 static uint16_t s_orig_dog_atk = 0;
+
+/*
+ * Double EXP (2x) pre-opcode hooks on $8F:8292 (Boy) and $8F:82D4 (Dog):
+ * $8F:827A is marked emit=false in symbols.toml so it runs in interp_bridge.
+ * When active, adds the enemy's 32-bit EXP reward ($8E:0023,X) once before the
+ * native instruction adds it a second time and performs normal level-up checks.
+ */
+static void SoeExpAddExtra(CpuState *cpu, uint32_t exp_lo_ram, uint32_t exp_hi_ram)
+{
+    if (!s_exp_2x_active || !cpu) return;
+    uint32_t ea_lo = (uint32_t)0x8E0023u + (uint32_t)cpu->X;
+    uint32_t ea_hi = (uint32_t)0x8E0025u + (uint32_t)cpu->X;
+    uint16_t exp_lo = cpu_read16(cpu, (uint8_t)(ea_lo >> 16), (uint16_t)(ea_lo & 0xFFFFu));
+    uint16_t exp_hi = cpu_read16(cpu, (uint8_t)(ea_hi >> 16), (uint16_t)(ea_hi & 0xFFFFu));
+    uint32_t gain = (uint32_t)exp_lo | ((uint32_t)exp_hi << 16);
+    if (gain == 0) return;
+
+    uint32_t cur = (uint32_t)g_ram[exp_lo_ram] |
+                   ((uint32_t)g_ram[exp_lo_ram + 1u] << 8) |
+                   ((uint32_t)g_ram[exp_hi_ram] << 16) |
+                   ((uint32_t)g_ram[exp_hi_ram + 1u] << 24);
+    uint64_t next = (uint64_t)cur + (uint64_t)gain;
+    if (next > 9999999u) next = 9999999u;
+    g_ram[exp_lo_ram]      = (uint8_t)(next & 0xFFu);
+    g_ram[exp_lo_ram + 1u] = (uint8_t)((next >> 8) & 0xFFu);
+    g_ram[exp_hi_ram]      = (uint8_t)((next >> 16) & 0xFFu);
+    g_ram[exp_hi_ram + 1u] = (uint8_t)((next >> 24) & 0xFFu);
+}
+
+static void SoeExpHookBoy(CpuState *cpu, uint32_t pc24)
+{
+    (void)pc24;
+    SoeExpAddExtra(cpu, 0x0A49u, 0x0A4Bu);
+}
+
+static void SoeExpHookDog(CpuState *cpu, uint32_t pc24)
+{
+    (void)pc24;
+    SoeExpAddExtra(cpu, 0x0A93u, 0x0A95u);
+}
+
+static void SoeInstallExp2xHooks(void)
+{
+    interp_bridge_add_pre_opcode_hook(0x8F8292u, SoeExpHookBoy);
+    interp_bridge_add_pre_opcode_hook(0x8F82D4u, SoeExpHookDog);
+}
 
 /* Camera tracking for subpixel scroll interpolation across high-refresh (100 Hz+) displays */
 static int16_t s_cam_x_prev = 0;
@@ -2453,6 +2501,7 @@ static void SoeSaveDebugConfig(void)
     fprintf(f, "  \"inf_stamina\": %d,\n", s_inf_stamina_active ? 1 : 0);
     fprintf(f, "  \"one_hit_ko\": %d,\n", s_one_hit_ko_active ? 1 : 0);
     fprintf(f, "  \"walk_walls\": %d,\n", s_walk_walls_active ? 1 : 0);
+    fprintf(f, "  \"exp_2x\": %d,\n", s_exp_2x_active ? 1 : 0);
     fprintf(f, "  \"fix_silver_sheath\": %d,\n", s_fix_silver_sheath ? 1 : 0);
     fprintf(f, "  \"fix_atlas_underflow\": %d,\n", s_fix_atlas_underflow ? 1 : 0);
     fprintf(f, "  \"fix_dog_leveling\": %d,\n", s_fix_dog_leveling ? 1 : 0);
@@ -2476,6 +2525,7 @@ static void SoeLoadDebugConfig(void)
         else if (sscanf(line, " \"inf_stamina\": %d", &val) == 1) s_inf_stamina_active = (val != 0);
         else if (sscanf(line, " \"one_hit_ko\": %d", &val) == 1) s_one_hit_ko_active = (val != 0);
         else if (sscanf(line, " \"walk_walls\": %d", &val) == 1) s_walk_walls_active = (val != 0);
+        else if (sscanf(line, " \"exp_2x\": %d", &val) == 1) s_exp_2x_active = (val != 0);
         else if (sscanf(line, " \"fix_silver_sheath\": %d", &val) == 1) s_fix_silver_sheath = (val != 0);
         else if (sscanf(line, " \"fix_atlas_underflow\": %d", &val) == 1) s_fix_atlas_underflow = (val != 0);
         else if (sscanf(line, " \"fix_dog_leveling\": %d", &val) == 1) s_fix_dog_leveling = (val != 0);
@@ -3191,6 +3241,17 @@ static void GetDebugWindowRect(int frame_w, int *out_x, int *out_y, int *out_w, 
     if (out_y) *out_y = y;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
+}
+
+/* Shared vertical layout for the Debug Tools window (render + mouse hit-test). */
+static void GetDebugToolsRowLayout(int dbg_y, int *out_top_div_y, int *out_start_y,
+                                   int *out_row_h, int *out_bot_div_y, int *out_foot_y)
+{
+    if (out_top_div_y) *out_top_div_y = dbg_y + 18;
+    if (out_start_y)   *out_start_y   = dbg_y + 22;
+    if (out_row_h)     *out_row_h     = 12;
+    if (out_bot_div_y) *out_bot_div_y = dbg_y + 141;
+    if (out_foot_y)    *out_foot_y    = dbg_y + 147;
 }
 
 static void GetGiveAllConfirmRect(int frame_w, int frame_h,
@@ -7069,9 +7130,8 @@ static void SoeGameEnhancementsTick(void)
                                       ((uint32_t)g_ram[0x4FCC] << 8) |
                                       ((uint32_t)g_ram[0x4FCD] << 16);
 
-            /* If Dog EXP was corrupted (e.g. 15,138,941 with 0xE7 in byte 2) exceeding threshold */
-            if ((next_threshold > 0 && dog_exp >= next_threshold + 1000u) ||
-                dog_exp >= 10000000u ||
+            /* If Dog EXP was corrupted (e.g. 15,138,941 with 0xE7 in byte 2) */
+            if (dog_exp >= 10000000u ||
                 (g_ram[0x0A95] == 0xE7 && dog_level < 50)) {
                 uint32_t base_exp = 0;
                 if (g_snes && g_snes->cart && g_snes->cart->rom &&
@@ -7634,6 +7694,7 @@ static void SoeResetAllToDefault(void)
     s_inf_stamina_active = false;
     s_one_hit_ko_active = false;
     s_walk_walls_active = false;
+    s_exp_2x_active = false;
     s_jukebox_lock_song = true;
     SoeResetVideoToDefault(false);
     SoeApplyDefaultBloomSettings();
@@ -8108,6 +8169,13 @@ static void AdjustDebugOption(int option_index, int direction)
                  s_walk_walls_active ? "On" : "Off");
         s_debug_toast_timer = 90;
         break;
+    case DBG_EXP_2X:
+        s_exp_2x_active = !s_exp_2x_active;
+        SoeSaveDebugConfig();
+        snprintf(s_debug_toast, sizeof(s_debug_toast), "Double EXP (2x): %s",
+                 s_exp_2x_active ? "On" : "Off");
+        s_debug_toast_timer = 90;
+        break;
     case DBG_DOG_FORM:
         DebugCycleDogForm(direction);
         break;
@@ -8156,6 +8224,9 @@ static void TriggerDebugAction(int option_index)
         break;
     case DBG_WALK_WALLS:
         AdjustDebugOption(DBG_WALK_WALLS, 1);
+        break;
+    case DBG_EXP_2X:
+        AdjustDebugOption(DBG_EXP_2X, 1);
         break;
     case DBG_DOG_FORM:
         DebugCycleDogForm(1);
@@ -8570,22 +8641,13 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
 
                 int dbg_x, dbg_y, dbg_w, dbg_h;
                 GetDebugWindowRect(frame_w, &dbg_x, &dbg_y, &dbg_w, &dbg_h);
-
-                /* Click on map ID header line in debug window toggles 0 <-> 1 */
-                if (fx >= dbg_x + 8 && fx <= dbg_x + dbg_w - 8 && fy >= dbg_y + 16 && fy <= dbg_y + 27) {
-                    uint16_t map_id = GetLoadedMapId();
-                    uint8_t cur_val = s_map_pillarbox[map_id & 0xFF];
-                    uint8_t new_val = (cur_val == 0) ? 1 : 0;
-                    s_map_pillarbox[map_id & 0xFF] = new_val;
-                    SoeSaveMapPillarboxConfig();
-                    snprintf(s_debug_toast, sizeof(s_debug_toast), "Map %u -> %d", (unsigned)map_id, (int)new_val);
-                    s_debug_toast_timer = 90;
-                    return false;
-                }
+                int dbg_start_y, dbg_row_h, dbg_bot_div_y;
+                GetDebugToolsRowLayout(dbg_y, NULL, &dbg_start_y, &dbg_row_h, &dbg_bot_div_y, NULL);
 
                 if (!s_warp_win_open && s_warp_slide <= 0.001f &&
-                    fx >= dbg_x + 8 && fx < dbg_x + dbg_w - 8 && fy >= dbg_y + 29 && fy < dbg_y + dbg_h - 8) {
-                    if (fy >= dbg_y + 131) {
+                    fx >= dbg_x + 8 && fx < dbg_x + dbg_w - 8 &&
+                    fy >= dbg_start_y - 1 && fy < dbg_y + dbg_h - 8) {
+                    if (fy >= dbg_bot_div_y) {
                         /* Click on 'B: Close' half of footer closes Debug Tools */
                         if (fx >= dbg_x + dbg_w / 2) {
                             s_debug_overlay = false;
@@ -8598,7 +8660,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                         }
                         return false;
                     }
-                    int row = (fy - (dbg_y + 30)) / 11;
+                    int row = (fy - (dbg_start_y - 1)) / dbg_row_h;
                     if (row >= 0 && row < DBG_TOTAL_COUNT) {
                         s_dbg_selected_row = row;
                         if (row == DBG_DOG_FORM && fx >= dbg_x + dbg_w - 26) {
@@ -9827,11 +9889,15 @@ void SoeSlideMenuInit(void)
     if (getenv("SOE_ONE_HIT_KO")) {
         s_one_hit_ko_active = true;
     }
+    if (getenv("SOE_EXP_2X")) {
+        s_exp_2x_active = true;
+    }
     if (getenv("SOE_HUD_ORIGINAL")) {
         s_hud_mode = SOE_HUD_ORIGINAL;
     }
 
     SoeInstallEnhancedRingMenuHooks();
+    SoeInstallExp2xHooks();
 }
 
 
@@ -11254,6 +11320,12 @@ void SoeBeginSimFrame(unsigned number)
             rom[0x1082B3] = 0x16;
             rom[0x1082B4] = 0x00;
         }
+    }
+
+    /* Dog Lv 39+ threshold check fix ($8F:82F6): vanilla BMI ($30) fails when low-word
+     * difference has bit 15 set; BCC ($90) matches Boy's unsigned check at $8F:82B4. */
+    if (rom && g_snes->cart->romSize >= 0x0F82F8u) {
+        rom[0x0F82F6] = s_fix_dog_leveling ? 0x90u : 0x30u;
     }
 
     /* Sync Toaster Dog's area-dependent SFX ($8C:8362[$3C]) with active SPC700 ARAM */
@@ -13286,23 +13358,18 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         int hdr_w = MeasureSmallText("== Debug Tools ==");
         DrawSmallText(pixels, stride, frame_h, dbg_x + (dbg_w - hdr_w) / 2, dbg_y + 9, "== Debug Tools ==", 0xFFFFFFFF);
 
-        /* Live Loaded Map ID in Hex & Decimal with Pillarbox Value */
-        char map_info_buf[32];
-        snprintf(map_info_buf, sizeof(map_info_buf), "Map %u ($%04X) [%d]",
-                 (unsigned)loaded_map, (unsigned)loaded_map, (int)pb_val);
-        uint32_t map_col = (pb_val == 0) ? 0xFFFFB050 : ((pb_val == 1) ? 0xFF90F0FF : 0xFFFF90FF);
-        DrawSmallText(pixels, stride, frame_h, dbg_x + 11, dbg_y + 18, map_info_buf, map_col);
+        int dbg_top_div_y, dbg_start_y, dbg_row_h, dbg_bot_div_y, dbg_foot_y;
+        GetDebugToolsRowLayout(dbg_y, &dbg_top_div_y, &dbg_start_y, &dbg_row_h, &dbg_bot_div_y, &dbg_foot_y);
 
         DrawSemiTransparentRect(pixels, stride, frame_h,
-                                dbg_x + 9, dbg_y + 27, dbg_w - 18, 1,
+                                dbg_x + 9, dbg_top_div_y, dbg_w - 18, 1,
                                 tc.div_r, tc.div_g, tc.div_b, 190);
 
-        int dbg_start_y = dbg_y + 30;
-        int dbg_row_h = 11;
         if (s_dbg_selected_row < 0 || s_dbg_selected_row >= DBG_TOTAL_COUNT) {
             s_dbg_selected_row = 0;
         }
 
+        const uint32_t kDbgCheckboxColor = 0xFF30E8C8u; /* Blue-green checkbox & mark */
         for (int i = 0; i < DBG_TOTAL_COUNT; i++) {
             int row_y = dbg_start_y + i * dbg_row_h;
             bool is_sel = (i == s_dbg_selected_row);
@@ -13314,25 +13381,36 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             }
 
             char text_buf[32];
+            bool is_checkbox = false;
+            bool is_checked = false;
             switch (i) {
             case DBG_GIVE_EVERYTHING:
                 snprintf(text_buf, sizeof(text_buf), "[+] Give Everything");
                 break;
             case DBG_INF_HP:
-                snprintf(text_buf, sizeof(text_buf), "[%c] Infinite HP",
-                         s_inf_hp_active ? 'X' : ' ');
+                is_checkbox = true;
+                is_checked = s_inf_hp_active;
+                snprintf(text_buf, sizeof(text_buf), "Infinite HP");
                 break;
             case DBG_INF_STAMINA:
-                snprintf(text_buf, sizeof(text_buf), "[%c] Infinite Stamina",
-                         s_inf_stamina_active ? 'X' : ' ');
+                is_checkbox = true;
+                is_checked = s_inf_stamina_active;
+                snprintf(text_buf, sizeof(text_buf), "Infinite Stamina");
                 break;
             case DBG_ONE_HIT_KO:
-                snprintf(text_buf, sizeof(text_buf), "[%c] One-Hit KO (999)",
-                         s_one_hit_ko_active ? 'X' : ' ');
+                is_checkbox = true;
+                is_checked = s_one_hit_ko_active;
+                snprintf(text_buf, sizeof(text_buf), "One-Hit KO (999)");
                 break;
             case DBG_WALK_WALLS:
-                snprintf(text_buf, sizeof(text_buf), "[%c] Walk Thru Walls",
-                         (s_walk_walls_active || s_post_warp_walk_timer > 0) ? 'X' : ' ');
+                is_checkbox = true;
+                is_checked = (s_walk_walls_active || s_post_warp_walk_timer > 0);
+                snprintf(text_buf, sizeof(text_buf), "Walk Thru Walls");
+                break;
+            case DBG_EXP_2X:
+                is_checkbox = true;
+                is_checked = s_exp_2x_active;
+                snprintf(text_buf, sizeof(text_buf), "Double EXP (2x)");
                 break;
             case DBG_DOG_FORM:
                 /* Right arrow beside option that cycles through dog forms */
@@ -13352,26 +13430,36 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 break;
             }
 
-            DrawSmallText(pixels, stride, frame_h, dbg_x + 20, row_y, text_buf,
-                          is_sel ? 0xFFFFFFFF : tc.subtext_col);
+            if (is_checkbox) {
+                DrawSmallText(pixels, stride, frame_h, dbg_x + 20, row_y, "[", kDbgCheckboxColor);
+                if (is_checked) {
+                    DrawSmallText(pixels, stride, frame_h, dbg_x + 23, row_y, "X", kDbgCheckboxColor);
+                }
+                DrawSmallText(pixels, stride, frame_h, dbg_x + 28, row_y, "]", kDbgCheckboxColor);
+                DrawSmallText(pixels, stride, frame_h, dbg_x + 34, row_y, text_buf,
+                              is_sel ? 0xFFFFFFFF : tc.subtext_col);
+            } else {
+                DrawSmallText(pixels, stride, frame_h, dbg_x + 20, row_y, text_buf,
+                              is_sel ? 0xFFFFFFFF : tc.subtext_col);
+            }
         }
 
         /* Bottom separator matching Settings drawer */
         DrawSemiTransparentRect(pixels, stride, frame_h,
-                                dbg_x + 9, dbg_y + 134, dbg_w - 18, 1,
+                                dbg_x + 9, dbg_bot_div_y, dbg_w - 18, 1,
                                 tc.div_r, tc.div_g, tc.div_b, 190);
 
         /* Toast feedback or Settings-style footer hints */
         if (s_debug_toast_timer > 0) {
             s_debug_toast_timer--;
             DrawSemiTransparentRect(pixels, stride, frame_h,
-                                    dbg_x + 9, dbg_y + 139, dbg_w - 18, 11,
+                                    dbg_x + 9, dbg_bot_div_y + 3, dbg_w - 18, 11,
                                     tc.sel_r, tc.sel_g, tc.sel_b, 245);
-            DrawSmallText(pixels, stride, frame_h, dbg_x + 12, dbg_y + 141, s_debug_toast, 0xFFFFFFFF);
+            DrawSmallText(pixels, stride, frame_h, dbg_x + 12, dbg_bot_div_y + 5, s_debug_toast, 0xFFFFFFFF);
         } else {
             const char *dbg_foot = "A: Activate  |  B: Close";
             int dfw = MeasureSmallText(dbg_foot);
-            DrawSmallText(pixels, stride, frame_h, dbg_x + (dbg_w - dfw) / 2, dbg_y + 141,
+            DrawSmallText(pixels, stride, frame_h, dbg_x + (dbg_w - dfw) / 2, dbg_foot_y,
                           dbg_foot, tc.subtext_col);
         }
         }
