@@ -8,6 +8,14 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+### v1.1.6
+- **Fixed Glass Dialog Icon / Currency Glyph Glitch:**
+  - Fixed the original blue SNES window pattern leaking behind currency and icon glyphs (such as `Talons`, `Jewels`, `Gold Coins`, and `Credits` in shop and ingredient dialogs) instead of continuing the active colored Glass dialog background.
+  - Added border-enclosed BG3 `0x23FF` hole flood-fill (`SoePromoteEnclosedDialogHoles()`) inside `SoeRenderProgrammaticDialogs()` so Glass bounds and translucent gradients extend seamlessly across transparent icon cutouts all the way to the right frame border.
+  - Added priority-3 dialog-hole OAM classification (`SoeScanDialogHoleSprites()`, `DrawDialogHoleForegroundSprites()`) in `SoeCapturePostSimState()`: suppresses 2bpp OAM window-pattern background sprites matching BG3 `cgram[1..3]` and renders foreground OAM glyphs crisply above Glass and below BG3 borders/text across both 60 Hz PPU rendering and high-refresh `RenderInterpolatedSprites()` (while leaving `Original (SNES)` mode untouched).
+- **Shared Sprite & BG3 Coordinate Helpers:** Unified OAM slot/tile/palette decoders (`SoeBuildObjPalette()`, `SoeGetDecodedSpriteTex()`, `SoeReadOamSlot()`, `SoeBg3MapRowOffset()`, `SoeBg3MapEntry()`, `SoeSpriteTileRow()`) across dialog rendering and sprite interpolation, and cleared dialog OAM masks on save-state load (`SoeLoadStateSlot()`).
+- **All Platforms Updated (`v1.1.6`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10106`), and Windows x64 Setup Pack.
+
 ### v1.1.5
 - **Save-State Preview Screenshots & Load State Card Grid:**
   - Saving a state (via `F5`–`F7` hotkeys or **Settings → Game → SAVE STATE**) now automatically saves a clean, scanline-free `.png` screenshot beside the save file (`saves/evermore.state1.png`–`.state3.png`) immediately after gameplay/widescreen rendering — even when CRT/Bloom shaders or the slide-out Settings menu are open.

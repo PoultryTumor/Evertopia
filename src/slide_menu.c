@@ -691,6 +691,14 @@ static SoeOamSnap s_oam_curr[128];
 static bool s_oam_initialized = false;
 static uint32_t s_oam_sim_gen = 1;
 static uint8_t s_oam_suppressed_mask[16];
+static uint8_t s_dialog_oam_bg_mask[16];
+static uint8_t s_dialog_oam_fg_mask[16];
+static uint8_t s_dialog_oam_effective_mask[16];
+
+static const uint8_t kSoeSpriteSizes[8][2] = {
+    {8, 16}, {8, 32}, {8, 64}, {16, 32},
+    {16, 64}, {32, 64}, {16, 32}, {16, 32}
+};
 
 typedef struct {
     uint32_t gen;
@@ -729,6 +737,372 @@ static inline int SoeDecodeOamX(const Ppu *ppu, int sl, uint16_t w0, uint8_t hi)
         }
     }
     return x;
+}
+
+/* Compute BG3 tilemap VRAM base offset for visible screen scanline ny. */
+static inline int SoeBg3MapRowOffset(int map_base, bool wider, bool higher, uint16_t vscr, int ny)
+{
+    int sy = (ny + 1) + (int)vscr;
+    int ty = (sy >> 3) & 0x1F;
+    int row_offs = map_base + (ty << 5);
+    if ((sy & 0x100) && higher) {
+        row_offs += wider ? 0x800 : 0x400;
+    }
+    return row_offs;
+}
+
+/* Read the BG3 tilemap entry at screen pixel column nx from a precomputed scanline row_offs. */
+static inline uint16_t SoeBg3MapEntry(const Ppu *ppu, int row_offs, bool wider, uint16_t hscr, int nx)
+{
+    int sx = nx + (int)hscr;
+    int tx = (sx >> 3) & 0x1F;
+    int addr = row_offs + tx;
+    if ((sx & 0x100) && wider) {
+        addr += 0x400;
+    }
+    return ppu->vram[addr & 0x7FFF];
+}
+
+/* Return pointer to row `tile_row` of sub-tile (tx_tile, ty_tile) within OAM sprite oam1. */
+static inline const uint16_t *SoeSpriteTileRow(const Ppu *ppu, int obj_adr, uint16_t oam1,
+                                               int tx_tile, int ty_tile, int tile_row)
+{
+    int used_tile = (((((oam1 & 0xFF) >> 4) + ty_tile) & 0x0F) << 4) |
+                    (((oam1 & 0x0F) + tx_tile) & 0x0F);
+    return &ppu->vram[(obj_adr + used_tile * 16 + (tile_row & 7)) & 0x7FFF];
+}
+
+/* Decode screen-space origin, attribute word, and square pixel size for OAM slot sl. */
+static inline void SoeReadOamSlot(const Ppu *ppu, int obj_size_mode, int sl,
+                                  int *out_x, int *out_y, uint16_t *out_w1, int *out_sz)
+{
+    uint16_t w0 = ppu->oam[sl * 2];
+    uint16_t w1 = ppu->oam[sl * 2 + 1];
+    uint8_t hi = (uint8_t)((ppu->highOam[sl >> 2] >> ((sl & 3) * 2)) & 0x03u);
+    int raw_y = (int)((w0 >> 8) & 0xFFu);
+    *out_x = SoeDecodeOamX(ppu, sl, w0, hi);
+    *out_y = (raw_y >= 224) ? (raw_y - 256) : raw_y;
+    *out_w1 = w1;
+    *out_sz = (int)kSoeSpriteSizes[obj_size_mode][(hi >> 1) & 1];
+}
+
+/* Build brightness-scaled XRGB8888 palette entries for CGRAM OBJ colors 128..255. */
+static void SoeBuildObjPalette(const Ppu *ppu, uint32_t obj_pal[128])
+{
+    uint8_t bright = PPU_brightness(ppu);
+    for (int i = 0; i < 128; i++) {
+        uint16_t c = ppu->cgram[128 + i];
+        uint8_t r = ppu_brightness_level((unsigned)(c & 0x1Fu), bright);
+        uint8_t g = ppu_brightness_level((unsigned)((c >> 5) & 0x1Fu), bright);
+        uint8_t b = ppu_brightness_level((unsigned)((c >> 10) & 0x1Fu), bright);
+        obj_pal[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    }
+}
+
+/* Decode and cache OAM sprite texels and tight opaque bounding box for the current sim frame. */
+static SoeSpriteTexCache *SoeGetDecodedSpriteTex(const Ppu *ppu, int sl,
+                                                 uint16_t oam1, int sz,
+                                                 const uint32_t obj_pal[128])
+{
+    int adr1 = PPU_objTileAdr1(ppu);
+    int adr2 = PPU_objTileAdr2(ppu);
+    int obj_adr = (oam1 & 0x100u) ? adr2 : adr1;
+    int pal_off = 16 * ((int)(oam1 & 0xE00u) >> 9);
+    bool hflip = (oam1 & 0x4000u) != 0;
+    bool vflip = (oam1 & 0x8000u) != 0;
+    uint8_t bright = PPU_brightness(ppu);
+
+    SoeSpriteTexCache *cache = &s_sprite_tex_cache[sl];
+    uint32_t *tex = cache->tex;
+    if (cache->gen != s_oam_sim_gen ||
+        cache->vram_writes != ppu->vramWriteCount ||
+        cache->w1 != oam1 ||
+        cache->obj_adr != obj_adr ||
+        cache->size != (uint8_t)sz ||
+        cache->bright != bright) {
+        cache->gen = s_oam_sim_gen;
+        cache->vram_writes = ppu->vramWriteCount;
+        cache->w1 = oam1;
+        cache->obj_adr = obj_adr;
+        cache->size = (uint8_t)sz;
+        cache->bright = bright;
+
+        int min_r = sz, max_r = -1, min_c = sz, max_c = -1;
+        for (int row = 0; row < sz; row++) {
+            int used_row = vflip ? (sz - 1 - row) : row;
+            uint32_t *tex_row = tex + row * sz;
+            for (int col = 0; col < sz; col += 8) {
+                int used_col = hflip ? (sz - 1 - col) : col;
+                const uint16_t *addr = SoeSpriteTileRow(ppu, obj_adr, oam1,
+                                                        used_col >> 3, used_row >> 3, used_row & 7);
+                uint32_t plane = (uint32_t)addr[0] | ((uint32_t)addr[8] << 16);
+                if (plane == 0u) {
+                    memset(tex_row + col, 0, 8 * sizeof(uint32_t));
+                    continue;
+                }
+                for (int px = 0; px < 8; px++) {
+                    int bit = hflip ? px : (7 - px);
+                    int c = (int)(((plane >> bit) & 1u) |
+                                  (((plane >> (8 + bit)) & 1u) << 1) |
+                                  (((plane >> (16 + bit)) & 1u) << 2) |
+                                  (((plane >> (24 + bit)) & 1u) << 3));
+                    if (c != 0) {
+                        tex_row[col + px] = obj_pal[pal_off + c];
+                        if (row < min_r) min_r = row;
+                        if (row > max_r) max_r = row;
+                        int cc = col + px;
+                        if (cc < min_c) min_c = cc;
+                        if (cc > max_c) max_c = cc;
+                    } else {
+                        tex_row[col + px] = 0u;
+                    }
+                }
+            }
+        }
+        cache->min_row = (uint8_t)min_r;
+        cache->max_row = (max_r >= 0) ? (uint8_t)max_r : 0u;
+        cache->min_col = (uint8_t)min_c;
+        cache->max_col = (max_c >= 0) ? (uint8_t)max_c : 0u;
+    }
+    return cache;
+}
+
+/* Return true when all sub-tiles are pure 2bpp (planes 2/3 zero) using BG3's window palette. */
+static bool SoeSpriteIs2bppWindowPattern(const Ppu *ppu, uint16_t w1, int sz)
+{
+    int pal = (int)((w1 >> 9) & 7u);
+    if (ppu->cgram[128 + pal * 16 + 1] != ppu->cgram[1] ||
+        ppu->cgram[128 + pal * 16 + 2] != ppu->cgram[2] ||
+        ppu->cgram[128 + pal * 16 + 3] != ppu->cgram[3]) {
+        return false;
+    }
+    int obj_adr = (w1 & 0x100u) ? PPU_objTileAdr2(ppu) : PPU_objTileAdr1(ppu);
+    bool any_nonzero = false;
+    for (int ty = 0; ty < sz; ty += 8) {
+        for (int tx = 0; tx < sz; tx += 8) {
+            for (int r = 0; r < 8; r++) {
+                const uint16_t *addr = SoeSpriteTileRow(ppu, obj_adr, w1, tx >> 3, ty >> 3, r);
+                if (addr[8] != 0u) return false;
+                if (addr[0] != 0u) any_nonzero = true;
+            }
+        }
+    }
+    return any_nonzero;
+}
+
+/* Return true if any non-zero texel of OAM sprite (raw_x, sy, w1, sz) lands over a BG3 0x23FF hole. */
+static bool SoeSpriteHitsDialogHole(const Ppu *ppu, int map_base, bool wider, bool higher,
+                                    uint16_t hscr, uint16_t vscr, int cap_h,
+                                    int raw_x, int sy, uint16_t w1, int sz)
+{
+    int x0 = (raw_x < 0) ? 0 : raw_x;
+    int y0 = (sy < 0) ? 0 : sy;
+    int x1 = (raw_x + sz > 256) ? 256 : (raw_x + sz);
+    int y1 = (sy + sz > cap_h) ? cap_h : (sy + sz);
+    if (x0 >= x1 || y0 >= y1) return false;
+
+    int obj_adr = (w1 & 0x100u) ? PPU_objTileAdr2(ppu) : PPU_objTileAdr1(ppu);
+    bool hflip = (w1 & 0x4000u) != 0;
+    bool vflip = (w1 & 0x8000u) != 0;
+
+    for (int ny = y0; ny < y1; ny++) {
+        int row = ny - sy;
+        int used_row = vflip ? (sz - 1 - row) : row;
+        int row_offs = SoeBg3MapRowOffset(map_base, wider, higher, vscr, ny);
+        for (int nx = x0; nx < x1; nx++) {
+            uint16_t entry = SoeBg3MapEntry(ppu, row_offs, wider, hscr, nx);
+            if ((entry & 0x23FFu) != 0x23FFu) continue;
+
+            int col = nx - raw_x;
+            int used_col = hflip ? (sz - 1 - col) : col;
+            const uint16_t *taddr = SoeSpriteTileRow(ppu, obj_adr, w1,
+                                                     used_col >> 3, used_row >> 3, used_row & 7);
+            uint32_t plane = (uint32_t)taddr[0] | ((uint32_t)taddr[8] << 16);
+            if (plane == 0u) continue;
+            int bit = 7 - (used_col & 7);
+            if (((plane >> bit) & 0x01010101u) != 0u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Classify pri=3 OAM sprites overlapping Mode-1 BG3 0x23FF dialog holes into pattern bg vs fg glyphs. */
+static void SoeScanDialogHoleSprites(const Ppu *ppu)
+{
+    memset(s_dialog_oam_bg_mask, 0, sizeof(s_dialog_oam_bg_mask));
+    memset(s_dialog_oam_fg_mask, 0, sizeof(s_dialog_oam_fg_mask));
+    if (!ppu || SoeGetActiveDialogTheme() == DIALOG_THEME_ORIGINAL || !s_dialog_capture_active) return;
+    if ((ppu->bgmode & 0x07) != 1 || (ppu->inidisp & 0x80) ||
+        !(ppu->screenEnabled[0] & 0x04) || !(ppu->screenEnabled[0] & 0x10)) {
+        return;
+    }
+
+    int cap_h = s_dialog_capture_h;
+    if (cap_h > 224) cap_h = 224;
+    if (cap_h <= 0) return;
+
+    int map_base = PPU_bgTilemapAdr(ppu, 2);
+    bool wider = PPU_bgTilemapWider(ppu, 2) != 0;
+    bool higher = PPU_bgTilemapHigher(ppu, 2) != 0;
+    uint16_t hscr = ppu->hScroll[2];
+    uint16_t vscr = ppu->vScroll[2];
+    int obj_size_mode = (int)PPU_objSize(ppu);
+
+    for (int sl = 0; sl < 128; sl++) {
+        int raw_x, sy, sz;
+        uint16_t w1;
+        SoeReadOamSlot(ppu, obj_size_mode, sl, &raw_x, &sy, &w1, &sz);
+        if (((w1 >> 12) & 3u) != 3u) continue;
+        if ((sy + sz <= 0) || (sy >= cap_h) || (raw_x + sz <= 0) || (raw_x >= 256)) continue;
+
+        if (!SoeSpriteHitsDialogHole(ppu, map_base, wider, higher, hscr, vscr,
+                                     cap_h, raw_x, sy, w1, sz)) {
+            continue;
+        }
+
+        if (SoeSpriteIs2bppWindowPattern(ppu, w1, sz)) {
+            s_dialog_oam_bg_mask[sl >> 3] |= (uint8_t)(1u << (sl & 7));
+        } else {
+            s_dialog_oam_fg_mask[sl >> 3] |= (uint8_t)(1u << (sl & 7));
+        }
+    }
+}
+
+/* Composite suppressed foreground OAM dialog glyphs cleanly on top of Glass effects before Pass 3 BG3. */
+static void DrawDialogHoleForegroundSprites(const Ppu *ppu, uint32_t *pixels, int stride,
+                                            int frame_w, int frame_h, int native_x0, int cap_h)
+{
+    if (!ppu || !pixels || cap_h <= 0) return;
+    uint64_t mask_lo = 0, mask_hi = 0;
+    memcpy(&mask_lo, s_dialog_oam_fg_mask, 8);
+    memcpy(&mask_hi, s_dialog_oam_fg_mask + 8, 8);
+    if ((mask_lo | mask_hi) == 0u) return;
+    if (PPU_forcedBlank(ppu)) return;
+
+    uint32_t obj_pal[128];
+    SoeBuildObjPalette(ppu, obj_pal);
+    int obj_size_mode = (int)PPU_objSize(ppu);
+    int first_oam = PPU_objPriority(ppu) ? ((ppu->oamaddl >> 1) & 0x7F) : 0;
+
+    for (int i = 127; i >= 0; i--) {
+        int sl = (first_oam + i) & 0x7F;
+        if (!(s_dialog_oam_fg_mask[sl >> 3] & (1u << (sl & 7)))) continue;
+
+        int raw_x, sy, sz;
+        uint16_t w1;
+        SoeReadOamSlot(ppu, obj_size_mode, sl, &raw_x, &sy, &w1, &sz);
+        if ((sy + sz <= 0) || (sy >= cap_h) || (raw_x + sz <= 0) || (raw_x >= 256)) continue;
+
+        SoeSpriteTexCache *cache = SoeGetDecodedSpriteTex(ppu, sl, w1, sz, obj_pal);
+        if (cache->min_row >= (uint8_t)sz) continue;
+
+        int min_r = (int)cache->min_row;
+        int max_r = (int)cache->max_row;
+        int min_c = (int)cache->min_col;
+        int max_c = (int)cache->max_col;
+        const uint32_t *tex = cache->tex;
+
+        for (int row = min_r; row <= max_r; row++) {
+            int ny = sy + row;
+            if (ny < 0 || ny >= cap_h || ny >= frame_h) continue;
+            uint32_t *dst_row = pixels + ny * stride;
+            const uint32_t *tex_row = tex + row * sz;
+            for (int col = min_c; col <= max_c; col++) {
+                uint32_t p = tex_row[col];
+                if (p == 0u) continue;
+                int nx = raw_x + col;
+                if (nx < 0 || nx >= 256) continue;
+                int fx = native_x0 + nx;
+                if (fx >= 0 && fx < frame_w) dst_row[fx] = p;
+            }
+        }
+    }
+}
+
+/* Flood-fill enclosed empty 0x23FF OAM hole pockets surrounded by borders and dialog fill tiles. */
+static void SoePromoteEnclosedDialogHoles(int tile_rows,
+                                          const uint8_t s_tile_border_cnt[28][32],
+                                          uint8_t s_tile_interior[28][32],
+                                          uint8_t s_tile_hole[28][32],
+                                          uint8_t s_tile_outside[28][32],
+                                          uint8_t s_tile_visited[28][32],
+                                          uint16_t s_tile_bfs_q[28 * 32],
+                                          int *interior_tile_count)
+{
+    if (!interior_tile_count || *interior_tile_count <= 0) return;
+
+    static const int kDx[4] = {-1, 1, 0, 0};
+    static const int kDy[4] = {0, 0, -1, 1};
+
+    int out_head = 0, out_tail = 0;
+    for (int ty = 0; ty < tile_rows; ty++) {
+        for (int tx = 0; tx < 32; tx++) {
+            if (ty != 0 && ty != tile_rows - 1 && tx != 0 && tx != 31) continue;
+            if (s_tile_interior[ty][tx] || s_tile_border_cnt[ty][tx] >= 4) continue;
+            s_tile_outside[ty][tx] = 1;
+            s_tile_bfs_q[out_tail++] = (uint16_t)((ty << 5) | tx);
+        }
+    }
+    while (out_head < out_tail) {
+        uint16_t cur = s_tile_bfs_q[out_head++];
+        int cy = cur >> 5;
+        int cx = cur & 31;
+        for (int d = 0; d < 4; d++) {
+            int nx = cx + kDx[d];
+            int ny = cy + kDy[d];
+            if (nx < 0 || nx >= 32 || ny < 0 || ny >= tile_rows) continue;
+            if (s_tile_outside[ny][nx] || s_tile_interior[ny][nx] || s_tile_border_cnt[ny][nx] >= 4) {
+                continue;
+            }
+            s_tile_outside[ny][nx] = 1;
+            s_tile_bfs_q[out_tail++] = (uint16_t)((ny << 5) | nx);
+        }
+    }
+
+    memset(s_tile_visited, 0, (size_t)28 * 32);
+    for (int ty = 0; ty < tile_rows; ty++) {
+        for (int tx = 0; tx < 32; tx++) {
+            if (s_tile_outside[ty][tx] || s_tile_interior[ty][tx] ||
+                s_tile_border_cnt[ty][tx] >= 4 || s_tile_visited[ty][tx]) {
+                continue;
+            }
+            int head = 0, tail = 0;
+            bool touches_interior = false;
+            s_tile_visited[ty][tx] = 1;
+            s_tile_bfs_q[tail++] = (uint16_t)((ty << 5) | tx);
+            while (head < tail) {
+                uint16_t cur = s_tile_bfs_q[head++];
+                int cy = cur >> 5;
+                int cx = cur & 31;
+                for (int d = 0; d < 4; d++) {
+                    int nx = cx + kDx[d];
+                    int ny = cy + kDy[d];
+                    if (nx < 0 || nx >= 32 || ny < 0 || ny >= tile_rows) continue;
+                    if (s_tile_interior[ny][nx] && !s_tile_hole[ny][nx]) {
+                        touches_interior = true;
+                    }
+                    if (s_tile_outside[ny][nx] || s_tile_interior[ny][nx] ||
+                        s_tile_border_cnt[ny][nx] >= 4 || s_tile_visited[ny][nx]) {
+                        continue;
+                    }
+                    s_tile_visited[ny][nx] = 1;
+                    s_tile_bfs_q[tail++] = (uint16_t)((ny << 5) | nx);
+                }
+            }
+            if (touches_interior) {
+                for (int k = 0; k < tail; k++) {
+                    uint16_t cur = s_tile_bfs_q[k];
+                    int cy = cur >> 5;
+                    int cx = cur & 31;
+                    s_tile_hole[cy][cx] = 1;
+                    s_tile_interior[cy][cx] = 1;
+                    (*interior_tile_count)++;
+                }
+            }
+        }
+    }
 }
 
 static void SoeSortOamMatchPairs(SoeOamMatchPair *arr, int n)
@@ -3787,6 +4161,9 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
     static uint8_t s_bg_border[224][256];
     static uint8_t s_bg_col[224][256];
     static uint8_t s_tile_interior[28][32];
+    static uint8_t s_tile_hole[28][32];
+    static uint8_t s_tile_outside[28][32];
+    static uint8_t s_tile_box_id[28][32];
     static uint8_t s_tile_visited[28][32];
     static uint16_t s_tile_bfs_q[28 * 32];
 
@@ -3794,6 +4171,9 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
     memset(s_bg_border, 0, (size_t)cap_h * 256);
     memset(s_bg_col, 0, (size_t)cap_h * 256);
     memset(s_tile_interior, 0, sizeof(s_tile_interior));
+    memset(s_tile_hole, 0, sizeof(s_tile_hole));
+    memset(s_tile_outside, 0, sizeof(s_tile_outside));
+    memset(s_tile_box_id, 0, sizeof(s_tile_box_id));
 
     int tile_rows = (cap_h + 7) >> 3;
     if (tile_rows > 28) tile_rows = 28;
@@ -3814,12 +4194,8 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
 
     for (int ny = 0; ny < cap_h; ny++) {
         int sy = (ny + 1) + (int)vscr;
-        int ty = (sy >> 3) & 0x1F;
         int py_base = sy & 7;
-        int row_offs = map_base + (ty << 5);
-        if ((sy & 0x100) && higher) {
-            row_offs += wider ? 0x800 : 0x400;
-        }
+        int row_offs = SoeBg3MapRowOffset(map_base, wider, higher, vscr, ny);
         const uint32_t *ov_row = &s_bg3_overlay_buf[ny * 256];
         int sty = ny >> 3;
 
@@ -3828,13 +4204,7 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
             if (!ov_px) continue;
 
             int sx = nx + (int)hscr;
-            int tx = (sx >> 3) & 0x1F;
-            int addr = row_offs + tx;
-            if ((sx & 0x100) && wider) {
-                addr += 0x400;
-            }
-
-            uint16_t entry = ppu->vram[addr & 0x7FFF];
+            uint16_t entry = SoeBg3MapEntry(ppu, row_offs, wider, hscr, nx);
             int tile_num = entry & 0x3FF;
             int pal = (entry >> 10) & 7;
             int px = (entry & 0x4000) ? (7 - (sx & 7)) : (sx & 7);
@@ -3876,8 +4246,14 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
         }
     }
 
+    SoePromoteEnclosedDialogHoles(tile_rows, s_tile_border_cnt,
+                                  s_tile_interior, s_tile_hole,
+                                  s_tile_outside, s_tile_visited,
+                                  s_tile_bfs_q, &interior_tile_count);
+
     /* Fast path: no dialog boxes detected -> pass through non-box BG3 pixels untouched */
     if (interior_tile_count == 0) {
+        DrawDialogHoleForegroundSprites(ppu, pixels, stride, frame_w, frame_h, native_x0, cap_h);
         for (int ny = 0; ny < cap_h; ny++) {
             const uint32_t *ov_row = &s_bg3_overlay_buf[ny * 256];
             uint32_t *dst_row = pixels + ny * stride;
@@ -3894,14 +4270,17 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
     /* Connected-component BFS on the 32x28 tile grid to isolate distinct/nested boxes */
     SoeDialogBoxRect boxes[16];
     int box_count = 0;
+    int next_box_id = 1;
     memset(s_tile_visited, 0, sizeof(s_tile_visited));
 
     for (int sty = 0; sty < tile_rows && box_count < 16; sty++) {
         for (int stx = 0; stx < 32 && box_count < 16; stx++) {
             if (!s_tile_interior[sty][stx] || s_tile_visited[sty][stx]) continue;
 
+            uint8_t cur_box_id = (uint8_t)next_box_id++;
             int head = 0, tail = 0;
             s_tile_visited[sty][stx] = 1;
+            s_tile_box_id[sty][stx] = cur_box_id;
             s_tile_bfs_q[tail++] = (uint16_t)((sty << 5) | stx);
 
             int min_tx = stx, max_tx = stx;
@@ -3918,18 +4297,22 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
 
                 if (cx > 0 && s_tile_interior[cy][cx - 1] && !s_tile_visited[cy][cx - 1]) {
                     s_tile_visited[cy][cx - 1] = 1;
+                    s_tile_box_id[cy][cx - 1] = cur_box_id;
                     s_tile_bfs_q[tail++] = (uint16_t)((cy << 5) | (cx - 1));
                 }
                 if (cx < 31 && s_tile_interior[cy][cx + 1] && !s_tile_visited[cy][cx + 1]) {
                     s_tile_visited[cy][cx + 1] = 1;
+                    s_tile_box_id[cy][cx + 1] = cur_box_id;
                     s_tile_bfs_q[tail++] = (uint16_t)((cy << 5) | (cx + 1));
                 }
                 if (cy > 0 && s_tile_interior[cy - 1][cx] && !s_tile_visited[cy - 1][cx]) {
                     s_tile_visited[cy - 1][cx] = 1;
+                    s_tile_box_id[cy - 1][cx] = cur_box_id;
                     s_tile_bfs_q[tail++] = (uint16_t)(((cy - 1) << 5) | cx);
                 }
                 if (cy + 1 < tile_rows && s_tile_interior[cy + 1][cx] && !s_tile_visited[cy + 1][cx]) {
                     s_tile_visited[cy + 1][cx] = 1;
+                    s_tile_box_id[cy + 1][cx] = cur_box_id;
                     s_tile_bfs_q[tail++] = (uint16_t)(((cy + 1) << 5) | cx);
                 }
             }
@@ -3940,11 +4323,16 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
             int ty1 = (max_ty + 1) * 8;
             if (ty1 > cap_h) ty1 = cap_h;
 
-            /* Refine interior rect to exact pixel bounds of s_bg_fill (handles vScroll/hScroll offsets) */
+            /* Refine interior rect to exact pixel bounds of s_bg_fill and enclosed holes */
             int ix0 = tx1, iy0 = ty1, ix1 = tx0, iy1 = ty0;
             for (int y = ty0; y < ty1; y++) {
+                int y_tile = y >> 3;
                 for (int x = tx0; x < tx1; x++) {
-                    if (s_bg_fill[y][x]) {
+                    int x_tile = x >> 3;
+                    bool in_hole = (s_tile_hole[y_tile][x_tile] &&
+                                    s_tile_box_id[y_tile][x_tile] == cur_box_id &&
+                                    !s_bg_border[y][x]);
+                    if (s_bg_fill[y][x] || in_hole) {
                         if (x < ix0) ix0 = x;
                         if (x + 1 > ix1) ix1 = x + 1;
                         if (y < iy0) iy0 = y;
@@ -3992,6 +4380,8 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
 
     DrawGlassDialogBoxEffects(pixels, stride, frame_w, frame_h, native_x0,
                               boxes, box_count, SoeGetActiveDialogTheme(), NULL);
+
+    DrawDialogHoleForegroundSprites(ppu, pixels, stride, frame_w, frame_h, native_x0, cap_h);
 
     /* Pass 3: Composite Authentic ROM Frame Borders, BG3 Cursors, Original ROM VWF Font & Text Shadows */
     for (int ny = 0; ny < cap_h; ny++) {
@@ -7901,6 +8291,9 @@ int SoeLoadStateSlot(int slot)
     s_frame_left_prev = 0;
     s_frame_left_curr = 0;
     memset(s_oam_suppressed_mask, 0, sizeof(s_oam_suppressed_mask));
+    memset(s_dialog_oam_bg_mask, 0, sizeof(s_dialog_oam_bg_mask));
+    memset(s_dialog_oam_fg_mask, 0, sizeof(s_dialog_oam_fg_mask));
+    memset(s_dialog_oam_effective_mask, 0, sizeof(s_dialog_oam_effective_mask));
     if (g_snes && g_snes->ppu) {
         PpuSetWsOamSuppressMask(g_snes->ppu, NULL);
     }
@@ -11010,6 +11403,8 @@ void SoeCapturePostSimState(void)
 
     /* Track 60 Hz OAM sprite positions for render-only subpixel sprite interpolation */
     memset(s_oam_suppressed_mask, 0, sizeof(s_oam_suppressed_mask));
+    s_oam_sim_gen++;
+    if (s_oam_sim_gen == 0) s_oam_sim_gen = 1;
     if (in_gameplay && g_snes && g_snes->ppu) {
         Ppu *ppu = g_snes->ppu;
         int extra_margin = SoeGetWidescreenExtra();
@@ -11019,12 +11414,7 @@ void SoeCapturePostSimState(void)
 
         if (!allow_suppress) {
             s_oam_initialized = false;
-            PpuSetWsOamSuppressMask(ppu, NULL);
         } else {
-            static const uint8_t kSpriteSizes[8][2] = {
-                {8, 16}, {8, 32}, {8, 64}, {16, 32},
-                {16, 64}, {32, 64}, {16, 32}, {16, 32}
-            };
             int obj_size_mode = PPU_objSize(ppu);
             int left_bound = (extra_margin > 0) ? (int)ppu->extraLeftCur : 0;
             int right_bound = (extra_margin > 0) ? (int)ppu->extraRightCur : 0;
@@ -11040,9 +11430,6 @@ void SoeCapturePostSimState(void)
                 }
             }
 
-            s_oam_sim_gen++;
-            if (s_oam_sim_gen == 0) s_oam_sim_gen = 1;
-
             uint8_t cur_active[128];
             int n_cur = 0;
             for (int sl = 0; sl < 128; sl++) {
@@ -11053,7 +11440,7 @@ void SoeCapturePostSimState(void)
                 int raw_x = SoeDecodeOamX(ppu, sl, w0, hi);
                 int raw_y = (int)((w0 >> 8) & 0xFFu);
                 int sy = (raw_y >= 224) ? (raw_y - 256) : raw_y;
-                uint8_t sz = kSpriteSizes[obj_size_mode][(hi >> 1) & 1];
+                uint8_t sz = kSoeSpriteSizes[obj_size_mode][(hi >> 1) & 1];
 
                 /* Exclude bottom HUD (sy >= 192), offscreen/hidden slots, and PPU left-hint clipped slots */
                 bool left_allowed = true;
@@ -11190,13 +11577,24 @@ void SoeCapturePostSimState(void)
             }
 
             s_oam_initialized = true;
-            PpuSetWsOamSuppressMask(ppu, s_oam_suppressed_mask);
         }
     } else {
         s_oam_initialized = false;
-        if (g_snes && g_snes->ppu) {
-            PpuSetWsOamSuppressMask(g_snes->ppu, NULL);
+    }
+
+    if (g_snes && g_snes->ppu) {
+        SoeScanDialogHoleSprites(g_snes->ppu);
+        uint8_t any = 0;
+        for (int i = 0; i < 16; i++) {
+            uint8_t m = (uint8_t)(s_oam_suppressed_mask[i] | s_dialog_oam_bg_mask[i] | s_dialog_oam_fg_mask[i]);
+            s_dialog_oam_effective_mask[i] = m;
+            any |= m;
         }
+        PpuSetWsOamSuppressMask(g_snes->ppu, any ? s_dialog_oam_effective_mask : NULL);
+    } else {
+        memset(s_dialog_oam_bg_mask, 0, sizeof(s_dialog_oam_bg_mask));
+        memset(s_dialog_oam_fg_mask, 0, sizeof(s_dialog_oam_fg_mask));
+        memset(s_dialog_oam_effective_mask, 0, sizeof(s_dialog_oam_effective_mask));
     }
 }
 
@@ -12056,17 +12454,8 @@ static void RenderInterpolatedSprites(uint32_t *pixels, int stride, int frame_w,
 
     /* Precompute OBJ palette RGB table (CGRAM 128..255) with current PPU brightness */
     uint32_t obj_pal[128];
-    uint8_t bright = PPU_brightness(ppu);
-    for (int i = 0; i < 128; i++) {
-        uint16_t c = ppu->cgram[128 + i];
-        uint8_t r = ppu_brightness_level((unsigned)(c & 0x1Fu), bright);
-        uint8_t g = ppu_brightness_level((unsigned)((c >> 5) & 0x1Fu), bright);
-        uint8_t b = ppu_brightness_level((unsigned)((c >> 10) & 0x1Fu), bright);
-        obj_pal[i] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-    }
+    SoeBuildObjPalette(ppu, obj_pal);
 
-    int adr1 = PPU_objTileAdr1(ppu);
-    int adr2 = PPU_objTileAdr2(ppu);
     bool in_gameplay = ((g_ram[0x0B29] & 0x03) == 0x03);
     bool cam_shifted = (in_gameplay && !s_lock_60fps && alpha >= 0.0 && alpha < 1.0 && s_cam_initialized);
     bool can_interp = s_interpolate_sprites && !s_lock_60fps && alpha >= 0.0 && alpha < 1.0;
@@ -12104,6 +12493,7 @@ static void RenderInterpolatedSprites(uint32_t *pixels, int stride, int frame_w,
     /* Draw in reverse OAM order (127 -> 0) so lower OAM slots appear in front */
     for (int sl = 127; sl >= 0; sl--) {
         if (!(s_oam_suppressed_mask[sl >> 3] & (1u << (sl & 7)))) continue;
+        if ((s_dialog_oam_bg_mask[sl >> 3] | s_dialog_oam_fg_mask[sl >> 3]) & (1u << (sl & 7))) continue;
 
         const SoeOamSnap *cur = &s_oam_curr[sl];
         const SoeOamSnap *prv = &s_oam_prev[sl];
@@ -12125,65 +12515,10 @@ static void RenderInterpolatedSprites(uint32_t *pixels, int stride, int frame_w,
 
         int sz = (int)cur->size;
         uint16_t oam1 = cur->w1;
-        int obj_adr = (oam1 & 0x100u) ? adr2 : adr1;
-        int pal_off = 16 * ((int)(oam1 & 0xE00u) >> 9);
-        bool hflip = (oam1 & 0x4000u) != 0;
-        bool vflip = (oam1 & 0x8000u) != 0;
 
         /* Decode sprite texels & tight opaque bounds (cached per 60 Hz sim frame & VRAM write count) */
-        SoeSpriteTexCache *cache = &s_sprite_tex_cache[sl];
-        uint32_t *tex = cache->tex;
-        if (cache->gen != s_oam_sim_gen ||
-            cache->vram_writes != ppu->vramWriteCount ||
-            cache->w1 != oam1 ||
-            cache->obj_adr != obj_adr ||
-            cache->size != (uint8_t)sz ||
-            cache->bright != bright) {
-            cache->gen = s_oam_sim_gen;
-            cache->vram_writes = ppu->vramWriteCount;
-            cache->w1 = oam1;
-            cache->obj_adr = obj_adr;
-            cache->size = (uint8_t)sz;
-            cache->bright = bright;
-
-            int min_r = sz, max_r = -1, min_c = sz, max_c = -1;
-            for (int row = 0; row < sz; row++) {
-                int used_row = vflip ? (sz - 1 - row) : row;
-                uint32_t *tex_row = tex + row * sz;
-                for (int col = 0; col < sz; col += 8) {
-                    int used_col = hflip ? (sz - 1 - col) : col;
-                    int used_tile = ((((oam1 & 0xFF) >> 4) + (used_row >> 3)) << 4) |
-                                    (((oam1 & 0x0F) + (used_col >> 3)) & 0x0F);
-                    const uint16_t *addr = &ppu->vram[(obj_adr + used_tile * 16 + (used_row & 7)) & 0x7FFF];
-                    uint32_t plane = (uint32_t)addr[0] | ((uint32_t)addr[8] << 16);
-                    if (plane == 0u) {
-                        memset(tex_row + col, 0, 8 * sizeof(uint32_t));
-                        continue;
-                    }
-                    for (int px = 0; px < 8; px++) {
-                        int bit = hflip ? px : (7 - px);
-                        int c = (int)(((plane >> bit) & 1u) |
-                                      (((plane >> (8 + bit)) & 1u) << 1) |
-                                      (((plane >> (16 + bit)) & 1u) << 2) |
-                                      (((plane >> (24 + bit)) & 1u) << 3));
-                        if (c != 0) {
-                            tex_row[col + px] = obj_pal[pal_off + c];
-                            if (row < min_r) min_r = row;
-                            if (row > max_r) max_r = row;
-                            int cc = col + px;
-                            if (cc < min_c) min_c = cc;
-                            if (cc > max_c) max_c = cc;
-                        } else {
-                            tex_row[col + px] = 0u;
-                        }
-                    }
-                }
-            }
-            cache->min_row = (uint8_t)min_r;
-            cache->max_row = (max_r >= 0) ? (uint8_t)max_r : 0u;
-            cache->min_col = (uint8_t)min_c;
-            cache->max_col = (max_c >= 0) ? (uint8_t)max_c : 0u;
-        }
+        SoeSpriteTexCache *cache = SoeGetDecodedSpriteTex(ppu, sl, oam1, sz, obj_pal);
+        const uint32_t *tex = cache->tex;
 
         if (cache->min_row >= (uint8_t)sz) continue; /* Fully transparent sprite */
         int min_r = (int)cache->min_row;
