@@ -306,6 +306,7 @@ static const SnesDesktopHostGame kGameHost = {
     .after_snes_init          = SoeAfterSnesInit,    /* First-boot UI SFX + Asset decompression cache */
     .mix_ui_audio             = SoeMixUiAudio,       /* Host-side UI SFX mixer */
     .get_native_overlay       = SoeGetNativeOverlay, /* High-res PC-resolution Warp PNG preview */
+    .get_native_overlays      = SoeGetNativeOverlays,/* Multi-slot PC-resolution Load State & Warp PNGs */
     .presentation_hz          = SoePresentationHz,   /* Decoupled high-refresh (100 Hz+) presentation */
     .draw_frame               = SoeDrawFrame,        /* Render PPU frame & slide-out options menu */
     .window_base_width        = SoeWindowBaseWidth,  /* Window scaling width calculations */

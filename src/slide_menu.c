@@ -837,6 +837,31 @@ static float s_warp_native_ov_h = 0.0f;
 static int s_warp_native_ov_fw = 0;
 static int s_warp_native_ov_fh = 0;
 
+/* Save-state screenshot capture + Load State card preview state (slots 0..2) */
+static uint8_t s_pending_state_thumb_mask = 0;
+static uint64_t s_state_thumb_gen[3] = { 1u, 1u, 1u };
+
+typedef struct {
+    bool probed;
+    bool valid;
+    int src_w, src_h;
+    char path[256];
+    uint64_t cached_gen;
+    uint32_t *thumb_px;
+    int thumb_w, thumb_h;
+} SoeStatePreviewCache;
+
+typedef struct {
+    bool active;
+    uint64_t key;
+    float x, y, w, h;
+    float clip_x, clip_y, clip_w, clip_h;
+    int fw, fh;
+} SoeStateNativeOvInfo;
+
+static SoeStatePreviewCache s_state_preview[3];
+static SoeStateNativeOvInfo s_state_native_ov[3];
+
 int SoeGetNativeOverlay(struct SnesNativeOverlay *out)
 {
     if (!out || !s_warp_native_ov_active || !s_warp_preview_valid) return 0;
@@ -850,7 +875,40 @@ int SoeGetNativeOverlay(struct SnesNativeOverlay *out)
     out->frame_h = s_warp_native_ov_fh;
     out->preserve_aspect = 1;
     out->alpha = 255;
+    out->has_clip = 0;
     return 1;
+}
+
+int SoeGetNativeOverlays(struct SnesNativeOverlay *out, int max_overlays)
+{
+    if (!out || max_overlays <= 0) return 0;
+    memset(out, 0, (size_t)max_overlays * sizeof(*out));
+    if (SoeGetNativeOverlay(&out[0])) {
+        return 1;
+    }
+    int active_count = 0;
+    int limit = (max_overlays < 3) ? max_overlays : 3;
+    for (int i = 0; i < limit; i++) {
+        const SoeStateNativeOvInfo *info = &s_state_native_ov[i];
+        if (!info->active || !s_state_preview[i].valid) continue;
+        out[i].image_key = info->key;
+        out[i].image_path = s_state_preview[i].path;
+        out[i].snes_x = info->x;
+        out[i].snes_y = info->y;
+        out[i].snes_w = info->w;
+        out[i].snes_h = info->h;
+        out[i].frame_w = info->fw;
+        out[i].frame_h = info->fh;
+        out[i].preserve_aspect = 0;
+        out[i].alpha = 255;
+        out[i].has_clip = 1;
+        out[i].clip_x = info->clip_x;
+        out[i].clip_y = info->clip_y;
+        out[i].clip_w = info->clip_w;
+        out[i].clip_h = info->clip_h;
+        active_count = i + 1;
+    }
+    return active_count;
 }
 
 /* ── Fallback 5x7 Bitmap Font (used only if ROM font is unavailable) ──────── */
@@ -923,18 +981,18 @@ static const uint8_t kFont5x7[62][7] = {
 /* ── Graphic Helper Primitives ────────────────────────────────────────────── */
 
 /*
- * Blend a semi-transparent colored rectangle over an ARGB8888 framebuffer.
- * Uses integer fixed-point alpha blending: (color * a + bg * (255 - a)) / 255.
+ * Blend a semi-transparent colored rectangle over an ARGB8888 framebuffer,
+ * clamped vertically to [clip_y0, clip_y1).
  */
-static void DrawSemiTransparentRect(uint32_t *dst, int stride, int h_max,
-                                    int x0, int y0, int w, int h,
-                                    uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+static void DrawSemiTransparentRectClipped(uint32_t *dst, int stride, int clip_y0, int clip_y1,
+                                           int x0, int y0, int w, int h,
+                                           uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
-    if (!dst || stride <= 0 || h_max <= 0) return;
+    if (!dst || stride <= 0 || clip_y1 <= clip_y0) return;
     int x_start = x0 < 0 ? 0 : x0;
-    int y_start = y0 < 0 ? 0 : y0;
+    int y_start = y0 < clip_y0 ? clip_y0 : y0;
     int x_end = (x0 + w) > stride ? stride : (x0 + w);
-    int y_end = (y0 + h) > h_max ? h_max : (y0 + h);
+    int y_end = (y0 + h) > clip_y1 ? clip_y1 : (y0 + h);
     if (x_start >= x_end || y_start >= y_end) return;
 
     const uint32_t inv_a = 255 - a;
@@ -953,6 +1011,17 @@ static void DrawSemiTransparentRect(uint32_t *dst, int stride, int h_max,
             row[x] = (0xFFu << 24) | (out_r << 16) | (out_g << 8) | out_b;
         }
     }
+}
+
+/*
+ * Blend a semi-transparent colored rectangle over an ARGB8888 framebuffer.
+ * Uses integer fixed-point alpha blending: (color * a + bg * (255 - a)) / 255.
+ */
+static void DrawSemiTransparentRect(uint32_t *dst, int stride, int h_max,
+                                    int x0, int y0, int w, int h,
+                                    uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    DrawSemiTransparentRectClipped(dst, stride, 0, h_max, x0, y0, w, h, r, g, b, a);
 }
 
 /*
@@ -1009,16 +1078,33 @@ static float GetMenuWidth(void)
 }
 
 /*
+ * Draw a rectangular 1-pixel border, clamped vertically to [clip_y0, clip_y1).
+ */
+static void DrawRectOutlineClipped(uint32_t *dst, int stride, int clip_y0, int clip_y1,
+                                   int x0, int y0, int w, int h,
+                                   uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    if (w <= 0 || h <= 0) return;
+    DrawSemiTransparentRectClipped(dst, stride, clip_y0, clip_y1, x0, y0, w, 1, r, g, b, a);
+    if (h > 1) {
+        DrawSemiTransparentRectClipped(dst, stride, clip_y0, clip_y1, x0, y0 + h - 1, w, 1, r, g, b, a);
+    }
+    if (h > 2) {
+        DrawSemiTransparentRectClipped(dst, stride, clip_y0, clip_y1, x0, y0 + 1, 1, h - 2, r, g, b, a);
+        if (w > 1) {
+            DrawSemiTransparentRectClipped(dst, stride, clip_y0, clip_y1, x0 + w - 1, y0 + 1, 1, h - 2, r, g, b, a);
+        }
+    }
+}
+
+/*
  * Draw a rectangular 1-pixel border.
  */
 static void DrawRectOutline(uint32_t *dst, int stride, int h_max,
                             int x0, int y0, int w, int h,
                             uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
-    DrawSemiTransparentRect(dst, stride, h_max, x0, y0, w, 1, r, g, b, a);
-    DrawSemiTransparentRect(dst, stride, h_max, x0, y0 + h - 1, w, 1, r, g, b, a);
-    DrawSemiTransparentRect(dst, stride, h_max, x0, y0, 1, h, r, g, b, a);
-    DrawSemiTransparentRect(dst, stride, h_max, x0 + w - 1, y0, 1, h, r, g, b, a);
+    DrawRectOutlineClipped(dst, stride, 0, h_max, x0, y0, w, h, r, g, b, a);
 }
 
 /*
@@ -2665,7 +2751,7 @@ static void BlurRegionGaussian(uint32_t *pixels, int stride, int frame_w, int fr
  * the slide-out settings drawer (conversation dialogue boxes keep BlurRegionGaussian).
  * Uses 3 cascaded O(1) separable box-blur passes (radii 4, 5, 4 -> sigma ~4.6 px)
  * in float precision to eliminate 8-bit banding and pixelation, applies subtle
- * frosted vibrancy, high-opacity glass tinting (88% -> 92%), curved top glass
+ * frosted vibrancy, translucent glass tinting (73% -> 77%), curved top glass
  * sheen, crisp inner edge highlight, and a soft exterior drop shadow.
  */
 static void RenderSlideMenuFrostedGlassHD(uint32_t *pixels, int stride,
@@ -2769,13 +2855,13 @@ static void RenderSlideMenuFrostedGlassHD(uint32_t *pixels, int stride,
     float rim_b = (float)pal->rim_top_b;
 
     /* Composite high-def frosted glass directly from float blur buffer:
-     * denser, more opaque (0.88 top -> 0.92 bottom) with smooth S-curve
+     * translucent tint (0.73 top -> 0.77 bottom) with smooth S-curve
      * gradient, subtle frosted vibrancy, curved top specular sheen, and
      * crisp inner glass bevel highlight. */
     for (int y = 0; y < rh; y++) {
         float t = (rh > 1) ? ((float)y / (float)(rh - 1)) : 0.0f;
         float ts = t * t * (3.0f - 2.0f * t); /* smoothstep */
-        float tint_alpha = 0.88f + 0.04f * ts;
+        float tint_alpha = 0.73f + 0.04f * ts;
         float inv_alpha = 1.0f - tint_alpha;
 
         /* Curved glass top sheen (quadratic falloff over top 44 px) */
@@ -3451,22 +3537,30 @@ static void GetMapBadgeLayout(int frame_w, uint16_t map_id, uint8_t pb_val,
     if (out_ty) *out_ty = y + ty_off;
 }
 
+static void DrawThemedHighlightRectClipped(uint32_t *pixels, int stride,
+                                           int clip_y0, int clip_y1,
+                                           int x, int y, int w, int h,
+                                           const SoeUiThemeColors *tc, bool active)
+{
+    if (!tc) return;
+    if (active) {
+        DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1, x, y, w, h,
+                                       tc->sel_r, tc->sel_g, tc->sel_b, 232);
+        DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1, x, y, w, h,
+                               tc->sel_brd_r, tc->sel_brd_g, tc->sel_brd_b, 220);
+    } else {
+        DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1, x, y, w, h,
+                                       tc->inact_r, tc->inact_g, tc->inact_b, 185);
+        DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1, x, y, w, h,
+                               tc->inact_brd_r, tc->inact_brd_g, tc->inact_brd_b, 165);
+    }
+}
+
 static void DrawThemedHighlightRect(uint32_t *pixels, int stride, int frame_h,
                                     int x, int y, int w, int h,
                                     const SoeUiThemeColors *tc, bool active)
 {
-    if (!tc) return;
-    if (active) {
-        DrawSemiTransparentRect(pixels, stride, frame_h, x, y, w, h,
-                                tc->sel_r, tc->sel_g, tc->sel_b, 232);
-        DrawRectOutline(pixels, stride, frame_h, x, y, w, h,
-                        tc->sel_brd_r, tc->sel_brd_g, tc->sel_brd_b, 220);
-    } else {
-        DrawSemiTransparentRect(pixels, stride, frame_h, x, y, w, h,
-                                tc->inact_r, tc->inact_g, tc->inact_b, 185);
-        DrawRectOutline(pixels, stride, frame_h, x, y, w, h,
-                        tc->inact_brd_r, tc->inact_brd_g, tc->inact_brd_b, 165);
-    }
+    DrawThemedHighlightRectClipped(pixels, stride, 0, frame_h, x, y, w, h, tc, active);
 }
 
 typedef struct {
@@ -7224,30 +7318,35 @@ static int GetGameTabRowHeight(void)
     return s_menu_full_font ? 13 : 9;
 }
 
+static int GetGameLoadCardHeight(void)
+{
+    return s_menu_full_font ? 71 : 74;
+}
+
 static int GetGameTabSectionY(int section)
 {
     if (s_menu_full_font) {
         /* 0: SAVE STATE, 1: LOAD STATE, 2: GAME SETTINGS, 3: MENU SETTINGS */
         switch (section) {
         case 0: return 48;
-        case 1: return 102;
-        case 2: return 156;
+        case 1: return 101;
+        case 2: return 187;
 #ifdef __ANDROID__
-        case 3: return 210;
+        case 3: return 240;
 #else
-        case 3: return 184;
+        case 3: return 215;
 #endif
         default: return 48;
         }
     }
     switch (section) {
     case 0: return 46;
-    case 1: return 81;
-    case 2: return 116;
+    case 1: return 84;
+    case 2: return 171;
 #ifdef __ANDROID__
-    case 3: return 152;
+    case 3: return 208;
 #else
-    case 3: return 134;
+    case 3: return 190;
 #endif
     default: return 46;
     }
@@ -7259,52 +7358,52 @@ static int GetGameTabRowY(int row)
         if (row < 3) {
             return 60 + row * 13;
         } else if (row < 6) {
-            return 114 + (row - 3) * 13;
+            return 112;
 #ifdef __ANDROID__
         } else if (row < 9) {
-            return 168 + (row - 6) * 13;
+            return 199 + (row - 6) * 13;
         } else if (row < 11) {
-            return 222 + (row - 9) * 13;
+            return 252 + (row - 9) * 13;
         } else if (row == GAME_OPT_RESET_ALL) {
-            return 252;
+            return 280;
         } else {
-            return 268;
+            return 296;
         }
 #else
         } else if (row == GAME_OPT_ORIGINAL_MODE) {
-            return 168;
+            return 199;
         } else if (row < 9) {
-            return 196 + (row - 7) * 13;
+            return 227 + (row - 7) * 13;
         } else if (row == GAME_OPT_RESET_ALL) {
-            return 226;
+            return 255;
         } else {
-            return 242;
+            return 271;
         }
 #endif
     }
     if (row < 3) {
         return 54 + row * 9;
     } else if (row < 6) {
-        return 89 + (row - 3) * 9;
+        return 93;
 #ifdef __ANDROID__
     } else if (row < 9) {
-        return 124 + (row - 6) * 9;
+        return 179 + (row - 6) * 9;
     } else if (row < 11) {
-        return 160 + (row - 9) * 9;
+        return 216 + (row - 9) * 9;
     } else if (row == GAME_OPT_RESET_ALL) {
-        return 180;
+        return 236;
     } else {
-        return 192;
+        return 248;
     }
 #else
     } else if (row == GAME_OPT_ORIGINAL_MODE) {
-        return 124;
+        return 179;
     } else if (row < 9) {
-        return 142 + (row - 7) * 9;
+        return 198 + (row - 7) * 9;
     } else if (row == GAME_OPT_RESET_ALL) {
-        return 162;
+        return 218;
     } else {
-        return 173;
+        return 229;
     }
 #endif
 }
@@ -7325,18 +7424,21 @@ static void UpdateGameTabScroll(int sel_row)
     if (sel_row != s_game_last_sel_row && sel_row >= 0 && sel_row < GAME_OPT_COUNT) {
         s_game_last_sel_row = sel_row;
         int ry = GetGameTabRowY(sel_row);
+        int item_h = (sel_row >= GAME_OPT_LOAD_STATE_1 && sel_row <= GAME_OPT_LOAD_STATE_3)
+                         ? GetGameLoadCardHeight()
+                         : rh;
         int top_want = ry;
         /* Keep section header visible when highlighting its first row */
         if (sel_row == 0) top_want = GetGameTabSectionY(0);
-        else if (sel_row == 3) top_want = GetGameTabSectionY(1);
+        else if (sel_row >= 3 && sel_row <= 5) top_want = GetGameTabSectionY(1);
         else if (sel_row == 6) top_want = GetGameTabSectionY(2);
         else if (sel_row == GAME_OPT_MENU_FONT) top_want = GetGameTabSectionY(3);
 
         if (top_want - s_game_scroll_y < view_top) {
             s_game_scroll_y = top_want - view_top;
         }
-        if (ry + rh - s_game_scroll_y > view_bot) {
-            s_game_scroll_y = ry + rh - view_bot;
+        if (ry + item_h - s_game_scroll_y > view_bot) {
+            s_game_scroll_y = ry + item_h - view_bot;
         }
     }
     if (s_game_scroll_y < 0) s_game_scroll_y = 0;
@@ -7355,6 +7457,40 @@ static void GetGameTabScrollbarMetrics(int drawer_x, int drawer_w, SoeScrollbarM
 #endif
     ComputeScrollbarMetrics(drawer_x + drawer_w - 12, view_top, 7, view_bot - view_top,
                             s_game_scroll_y, view_bot - view_top, last_y - view_top, out);
+}
+
+static void GetGameLoadCardRect(int slot, int drawer_x, int drawer_w, int scroll_y,
+                                int *out_x, int *out_y, int *out_w, int *out_h)
+{
+    SoeScrollbarMetrics sb;
+    GetGameTabScrollbarMetrics(drawer_x, drawer_w, &sb);
+    int content_x = drawer_x + 10;
+    int content_w = drawer_w - 20;
+    int list_w = (sb.max_scroll > 0) ? (content_w - 6) : content_w;
+    int gap = (list_w < 260) ? 4 : ((list_w > 360) ? 8 : 6);
+    int card_w = (list_w - 2 * gap) / 3;
+    int total_w = 3 * card_w + 2 * gap;
+    int start_x = content_x + (list_w - total_w) / 2;
+    int card_h = GetGameLoadCardHeight();
+    int card_x = start_x + slot * (card_w + gap);
+    int card_y = GetGameTabRowY(GAME_OPT_LOAD_STATE_1 + slot) - scroll_y;
+    if (out_x) *out_x = card_x;
+    if (out_y) *out_y = card_y;
+    if (out_w) *out_w = card_w;
+    if (out_h) *out_h = card_h;
+}
+
+static void GetGameLoadCardPreviewRect(int card_x, int card_y, int card_w, int card_h,
+                                       int *out_x, int *out_y, int *out_w, int *out_h)
+{
+    int pad = 2;
+    int footer_h = s_menu_full_font ? 13 : 12;
+    int prev_h = card_h - pad - footer_h;
+    if (prev_h < 20) prev_h = 20;
+    if (out_x) *out_x = card_x + pad;
+    if (out_y) *out_y = card_y + pad;
+    if (out_w) *out_w = card_w - 2 * pad;
+    if (out_h) *out_h = prev_h;
 }
 
 static void GetVideoTabScrollbarMetrics(int drawer_x, int drawer_w, SoeScrollbarMetrics *out)
@@ -7450,6 +7586,13 @@ static void SoeStateSlotPath(int slot, char *buf, size_t buflen)
     snprintf(buf, buflen, "%s/evermore.state%d", root, slot + 1);
 }
 
+static void SoeStatePreviewPath(int slot, char *buf, size_t buflen)
+{
+    const char *root = RtlSaveRoot();
+    if (!root || !root[0]) root = "saves";
+    snprintf(buf, buflen, "%s/evermore.state%d.png", root, slot + 1);
+}
+
 static bool SoeStateSlotExists(int slot)
 {
     if (slot < 0 || slot >= 3) return false;
@@ -7459,6 +7602,160 @@ static bool SoeStateSlotExists(int slot)
     if (!f) return false;
     fclose(f);
     return true;
+}
+
+static void InvalidateStatePreviewCache(int slot)
+{
+    if (slot < 0 || slot >= 3) return;
+    free(s_state_preview[slot].thumb_px);
+    memset(&s_state_preview[slot], 0, sizeof(s_state_preview[slot]));
+    s_state_thumb_gen[slot]++;
+}
+
+static void UpdateStatePreviewInfo(int slot)
+{
+    if (slot < 0 || slot >= 3) return;
+    SoeStatePreviewCache *c = &s_state_preview[slot];
+    if (c->probed) return;
+    c->probed = true;
+    c->valid = false;
+    c->src_w = 0;
+    c->src_h = 0;
+    SoeStatePreviewPath(slot, c->path, sizeof(c->path));
+    int w = 0, h = 0, comp = 0;
+    if (stbi_info(c->path, &w, &h, &comp) && w > 0 && h > 0) {
+        c->src_w = w;
+        c->src_h = h;
+        c->valid = true;
+    }
+}
+
+static void ComputeStatePreviewFittedRect(int box_x, int box_y, int box_w, int box_h,
+                                          int src_w, int src_h,
+                                          int *out_x, int *out_y, int *out_w, int *out_h)
+{
+    if (box_w <= 0 || box_h <= 0 || src_w <= 0 || src_h <= 0) {
+        if (out_x) *out_x = box_x;
+        if (out_y) *out_y = box_y;
+        if (out_w) *out_w = 0;
+        if (out_h) *out_h = 0;
+        return;
+    }
+    int dw = box_w;
+    int dh = (box_w * src_h + src_w / 2) / src_w;
+    if (dh > box_h) {
+        dh = box_h;
+        dw = (box_h * src_w + src_h / 2) / src_h;
+    }
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    if (dw > box_w) dw = box_w;
+    if (dh > box_h) dh = box_h;
+    if (out_x) *out_x = box_x + (box_w - dw) / 2;
+    if (out_y) *out_y = box_y + (box_h - dh) / 2;
+    if (out_w) *out_w = dw;
+    if (out_h) *out_h = dh;
+}
+
+static bool EnsureStateFallbackThumb(int slot, int dst_w, int dst_h)
+{
+    if (slot < 0 || slot >= 3 || dst_w <= 0 || dst_h <= 0) return false;
+    UpdateStatePreviewInfo(slot);
+    SoeStatePreviewCache *c = &s_state_preview[slot];
+    if (!c->valid) return false;
+    uint64_t gen = s_state_thumb_gen[slot];
+    if (c->thumb_px && c->thumb_w == dst_w && c->thumb_h == dst_h && c->cached_gen == gen) {
+        return true;
+    }
+
+    int sw = 0, sh = 0, comp = 0;
+    unsigned char *rgba = stbi_load(c->path, &sw, &sh, &comp, 4);
+    if (!rgba || sw <= 0 || sh <= 0) {
+        if (rgba) stbi_image_free(rgba);
+        return false;
+    }
+
+    uint32_t *out_px = (uint32_t *)malloc((size_t)dst_w * (size_t)dst_h * sizeof(uint32_t));
+    if (!out_px) {
+        stbi_image_free(rgba);
+        return false;
+    }
+
+    /* Area-averaged box downsample keeps fine pixel-art details sharp without shimmer. */
+    for (int dy = 0; dy < dst_h; dy++) {
+        float sy0 = ((float)dy * (float)sh) / (float)dst_h;
+        float sy1 = ((float)(dy + 1) * (float)sh) / (float)dst_h;
+        int iy0 = (int)floorf(sy0);
+        int iy1 = (int)ceilf(sy1) - 1;
+        if (iy0 < 0) iy0 = 0;
+        if (iy1 >= sh) iy1 = sh - 1;
+        for (int dx = 0; dx < dst_w; dx++) {
+            float sx0 = ((float)dx * (float)sw) / (float)dst_w;
+            float sx1 = ((float)(dx + 1) * (float)sw) / (float)dst_w;
+            int ix0 = (int)floorf(sx0);
+            int ix1 = (int)ceilf(sx1) - 1;
+            if (ix0 < 0) ix0 = 0;
+            if (ix1 >= sw) ix1 = sw - 1;
+
+            float sr = 0.0f, sg = 0.0f, sb = 0.0f, wsum = 0.0f;
+            for (int sy = iy0; sy <= iy1; sy++) {
+                float wy = 1.0f;
+                if ((float)sy < sy0) wy -= (sy0 - (float)sy);
+                if ((float)(sy + 1) > sy1) wy -= ((float)(sy + 1) - sy1);
+                if (wy <= 0.0f) continue;
+                const uint8_t *row = rgba + (size_t)sy * (size_t)sw * 4u;
+                for (int sx = ix0; sx <= ix1; sx++) {
+                    float wx = 1.0f;
+                    if ((float)sx < sx0) wx -= (sx0 - (float)sx);
+                    if ((float)(sx + 1) > sx1) wx -= ((float)(sx + 1) - sx1);
+                    if (wx <= 0.0f) continue;
+                    float w = wx * wy;
+                    const uint8_t *p = row + (size_t)sx * 4u;
+                    sr += (float)p[0] * w;
+                    sg += (float)p[1] * w;
+                    sb += (float)p[2] * w;
+                    wsum += w;
+                }
+            }
+            if (wsum > 0.0f) {
+                float inv = 1.0f / wsum;
+                int r = ClampByte((int)(sr * inv + 0.5f));
+                int g = ClampByte((int)(sg * inv + 0.5f));
+                int b = ClampByte((int)(sb * inv + 0.5f));
+                out_px[dy * dst_w + dx] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            } else {
+                out_px[dy * dst_w + dx] = 0xFF000000u;
+            }
+        }
+    }
+    stbi_image_free(rgba);
+
+    free(c->thumb_px);
+    c->thumb_px = out_px;
+    c->thumb_w = dst_w;
+    c->thumb_h = dst_h;
+    c->cached_gen = gen;
+    return true;
+}
+
+static void BlitStateFallbackThumbClipped(uint32_t *pixels, int stride,
+                                          int clip_x0, int clip_y0, int clip_x1, int clip_y1,
+                                          int slot, int dst_x, int dst_y, int dst_w, int dst_h)
+{
+    if (!pixels || !EnsureStateFallbackThumb(slot, dst_w, dst_h)) return;
+    const uint32_t *src = s_state_preview[slot].thumb_px;
+    int x0 = (dst_x < clip_x0) ? clip_x0 : dst_x;
+    int y0 = (dst_y < clip_y0) ? clip_y0 : dst_y;
+    int x1 = (dst_x + dst_w > clip_x1) ? clip_x1 : (dst_x + dst_w);
+    int y1 = (dst_y + dst_h > clip_y1) ? clip_y1 : (dst_y + dst_h);
+    if (x0 >= x1 || y0 >= y1) return;
+    size_t row_bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
+    int src_x_off = x0 - dst_x;
+    for (int y = y0; y < y1; y++) {
+        memcpy(pixels + y * stride + x0,
+               src + (y - dst_y) * dst_w + src_x_off,
+               row_bytes);
+    }
 }
 
 int SoeSaveStateSlot(int slot)
@@ -7524,6 +7821,7 @@ int SoeSaveStateSlot(int slot)
 
     char msg[64];
     if (ok) {
+        s_pending_state_thumb_mask |= (uint8_t)(1u << slot);
         snprintf(msg, sizeof(msg), "State %d Saved", slot + 1);
     } else {
         snprintf(msg, sizeof(msg), "State %d Save Failed", slot + 1);
@@ -8245,6 +8543,49 @@ static void TriggerDebugAction(int option_index)
 
 
 
+static int HitTestGameTabRow(int fx, int fy, int drawer_w)
+{
+    const int view_top = s_menu_full_font ? 47 : 46;
+    const int view_bot = 183;
+    if (fy < view_top || fy > view_bot) return -1;
+
+    int grh = GetGameTabRowHeight();
+#ifdef __ANDROID__
+    int exit_y = GetGameTabRowY(GAME_OPT_EXIT_TO_DESKTOP) - s_game_scroll_y;
+    if (fy >= exit_y && fy < exit_y + grh) {
+        return GAME_OPT_EXIT_TO_DESKTOP;
+    }
+    int loop_end = GAME_OPT_EXIT_TO_DESKTOP;
+#else
+    int exit_y = GetGameTabRowY(GAME_OPT_EXIT_TO_LAUNCHER) - s_game_scroll_y;
+    if (fy >= exit_y && fy < exit_y + grh) {
+        int lx = 0, lw = 0, dx = 0, dw = 0;
+        s_draw_full_font = s_menu_full_font;
+        GetGameExitButtonBounds(0, drawer_w, &lx, &lw, &dx, &dw);
+        s_draw_full_font = false;
+        return (fx >= dx - 6) ? GAME_OPT_EXIT_TO_DESKTOP : GAME_OPT_EXIT_TO_LAUNCHER;
+    }
+    int loop_end = GAME_OPT_EXIT_TO_LAUNCHER;
+#endif
+
+    for (int s = 0; s < 3; s++) {
+        int cx, cy, cw, ch;
+        GetGameLoadCardRect(s, 0, drawer_w, s_game_scroll_y, &cx, &cy, &cw, &ch);
+        if (fx >= cx && fx < cx + cw && fy >= cy && fy < cy + ch) {
+            return GAME_OPT_LOAD_STATE_1 + s;
+        }
+    }
+
+    for (int r = 0; r < loop_end; r++) {
+        if (r >= GAME_OPT_LOAD_STATE_1 && r <= GAME_OPT_LOAD_STATE_3) continue;
+        int ry = GetGameTabRowY(r) - s_game_scroll_y;
+        if (fy >= ry && fy < ry + grh) {
+            return r;
+        }
+    }
+    return -1;
+}
+
 /* ── SDL Event Filter & Controller / Keyboard Polling ─────────────────────── */
 
 static bool s_pending_toggle_event = false;
@@ -8800,40 +9141,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     int count = GetTabOptionCount(s_active_tab);
                     int clicked_row = -1;
                     if (s_active_tab == TAB_GAME_OPTIONS) {
-                        int grh = GetGameTabRowHeight();
-                        if (fy >= 46 && fy <= 184) {
-#ifdef __ANDROID__
-                            int exit_y = GetGameTabRowY(GAME_OPT_EXIT_TO_DESKTOP) - s_game_scroll_y;
-                            if (fy >= exit_y && fy < exit_y + grh) {
-                                clicked_row = GAME_OPT_EXIT_TO_DESKTOP;
-                            } else {
-                                for (int r = 0; r < GAME_OPT_EXIT_TO_DESKTOP; r++) {
-                                    int ry = GetGameTabRowY(r) - s_game_scroll_y;
-                                    if (fy >= ry && fy < ry + grh) {
-                                        clicked_row = r;
-                                        break;
-                                    }
-                                }
-                            }
-#else
-                            int exit_y = GetGameTabRowY(GAME_OPT_EXIT_TO_LAUNCHER) - s_game_scroll_y;
-                            if (fy >= exit_y && fy < exit_y + grh) {
-                                int lx = 0, lw = 0, dx = 0, dw = 0;
-                                s_draw_full_font = s_menu_full_font;
-                                GetGameExitButtonBounds(0, drawer_w, &lx, &lw, &dx, &dw);
-                                s_draw_full_font = false;
-                                clicked_row = (fx >= dx - 6) ? GAME_OPT_EXIT_TO_DESKTOP : GAME_OPT_EXIT_TO_LAUNCHER;
-                            } else {
-                                for (int r = 0; r < GAME_OPT_EXIT_TO_LAUNCHER; r++) {
-                                    int ry = GetGameTabRowY(r) - s_game_scroll_y;
-                                    if (fy >= ry && fy < ry + grh) {
-                                        clicked_row = r;
-                                        break;
-                                    }
-                                }
-                            }
-#endif
-                        }
+                        clicked_row = HitTestGameTabRow(fx, fy, drawer_w);
                     } else if (s_active_tab == TAB_VIDEO_OPTIONS) {
                         int av_vis = GetAvVisibleRows();
                         int max_vis = (count < av_vis) ? count : av_vis;
@@ -8940,40 +9248,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 int count = GetTabOptionCount(s_active_tab);
                 int hover_row = -1;
                 if (s_active_tab == TAB_GAME_OPTIONS) {
-                    int grh = GetGameTabRowHeight();
-                    if (fy >= 46 && fy <= 184) {
-#ifdef __ANDROID__
-                        int exit_y = GetGameTabRowY(GAME_OPT_EXIT_TO_DESKTOP) - s_game_scroll_y;
-                        if (fy >= exit_y && fy < exit_y + grh) {
-                            hover_row = GAME_OPT_EXIT_TO_DESKTOP;
-                        } else {
-                            for (int r = 0; r < GAME_OPT_EXIT_TO_DESKTOP; r++) {
-                                int ry = GetGameTabRowY(r) - s_game_scroll_y;
-                                if (fy >= ry && fy < ry + grh) {
-                                    hover_row = r;
-                                    break;
-                                }
-                            }
-                        }
-#else
-                        int exit_y = GetGameTabRowY(GAME_OPT_EXIT_TO_LAUNCHER) - s_game_scroll_y;
-                        if (fy >= exit_y && fy < exit_y + grh) {
-                            int lx = 0, lw = 0, dx = 0, dw = 0;
-                            s_draw_full_font = s_menu_full_font;
-                            GetGameExitButtonBounds(0, drawer_w, &lx, &lw, &dx, &dw);
-                            s_draw_full_font = false;
-                            hover_row = (fx >= dx - 6) ? GAME_OPT_EXIT_TO_DESKTOP : GAME_OPT_EXIT_TO_LAUNCHER;
-                        } else {
-                            for (int r = 0; r < GAME_OPT_EXIT_TO_LAUNCHER; r++) {
-                                int ry = GetGameTabRowY(r) - s_game_scroll_y;
-                                if (fy >= ry && fy < ry + grh) {
-                                    hover_row = r;
-                                    break;
-                                }
-                            }
-                        }
-#endif
-                    }
+                    hover_row = HitTestGameTabRow(fx, fy, drawer_w);
                 } else if (s_active_tab == TAB_VIDEO_OPTIONS) {
                     int av_vis = GetAvVisibleRows();
                     int max_vis = (count < av_vis) ? count : av_vis;
@@ -9311,6 +9586,16 @@ static void PollMenuKeyboardDirect(void)
         } else if (act_down && !s_prev_act) {
             SoePlayUiSfx(1);
             AdjustTabOption(s_active_tab, cur_row, 1);
+        } else if (s_active_tab == TAB_GAME_OPTIONS &&
+                   cur_row >= GAME_OPT_LOAD_STATE_1 && cur_row <= GAME_OPT_LOAD_STATE_3 &&
+                   ((lf_down && !s_prev_left) || (rt_down && !s_prev_right))) {
+            if (lf_down && !s_prev_left && cur_row > GAME_OPT_LOAD_STATE_1) {
+                s_tab_selected_row[s_active_tab] = cur_row - 1;
+                SoePlayUiSfx(0);
+            } else if (rt_down && !s_prev_right && cur_row < GAME_OPT_LOAD_STATE_3) {
+                s_tab_selected_row[s_active_tab] = cur_row + 1;
+                SoePlayUiSfx(0);
+            }
         } else if (key_lf && !s_prev_key_lf) {
             /* Keyboard Left Arrow: step option backward (or switch Exit buttons) */
 #ifndef __ANDROID__
@@ -9321,7 +9606,7 @@ static void PollMenuKeyboardDirect(void)
                 }
             } else
 #endif
-            {
+            if (!(s_active_tab == TAB_GAME_OPTIONS && cur_row >= GAME_OPT_SAVE_STATE_1 && cur_row <= GAME_OPT_LOAD_STATE_3)) {
                 SoePlayUiSfx(1);
                 AdjustTabOption(s_active_tab, cur_row, -1);
             }
@@ -9335,7 +9620,7 @@ static void PollMenuKeyboardDirect(void)
                 }
             } else
 #endif
-            {
+            if (!(s_active_tab == TAB_GAME_OPTIONS && cur_row >= GAME_OPT_SAVE_STATE_1 && cur_row <= GAME_OPT_LOAD_STATE_3)) {
                 SoePlayUiSfx(1);
                 AdjustTabOption(s_active_tab, cur_row, 1);
             }
@@ -11437,6 +11722,73 @@ void SoeBeginSimFrame(unsigned number)
 
 
 
+static void ApplyWidescreenPillarboxClamp(uint32_t *pixels, int stride,
+                                         int frame_w, int frame_h,
+                                         int extra, bool menu_mosaic,
+                                         bool map_pillarboxed)
+{
+    if (!pixels || extra <= 0) return;
+
+    int clamp_left = 0;
+    int clamp_right = frame_w;
+    if (!menu_mosaic) {
+        if (s_original_mode || (s_pillarbox_enabled && map_pillarboxed)) {
+            clamp_left = extra;
+            clamp_right = extra + 256;
+        } else if (g_snes && g_snes->ppu) {
+            Ppu *ppu = g_snes->ppu;
+            int frame_left = (int)ppu->extraFrameLeft;
+            clamp_left = frame_left - (int)ppu->extraLeftCur;
+            clamp_right = frame_left + 256 + (int)ppu->extraRightCur;
+        } else {
+            clamp_left = extra - s_cur_left_space;
+            clamp_right = extra + 256 + s_cur_right_space;
+        }
+    }
+
+    if (clamp_left <= 0 && clamp_right >= frame_w) return;
+
+    /* Embedded black bar graphic (128px wide, compiled into binary) used for both sides */
+    enum { SOE_PILLARBOX_BAR_W = 128 };
+    static uint32_t s_pillarbox_bar_gfx[SOE_PILLARBOX_BAR_W];
+    static bool s_pillarbox_bar_init = false;
+    if (!s_pillarbox_bar_init) {
+        for (int i = 0; i < SOE_PILLARBOX_BAR_W; i++) {
+            s_pillarbox_bar_gfx[i] = 0xFF000000u;
+        }
+        s_pillarbox_bar_init = true;
+    }
+
+    int left_w = clamp_left;
+    if (left_w > frame_w) left_w = frame_w;
+    if (left_w > SOE_PILLARBOX_BAR_W) left_w = SOE_PILLARBOX_BAR_W;
+
+    int right_x = (clamp_right > 0 ? clamp_right : 0);
+    int right_w = frame_w - right_x;
+    if (right_w > SOE_PILLARBOX_BAR_W) right_w = SOE_PILLARBOX_BAR_W;
+
+    bool hud_vis = ((g_ram[0x0B29] & 0x03) != 0);
+    bool is_mode1_16x16 = (g_snes && g_snes->ppu) &&
+                          ((g_snes->ppu->bgmode & 0x07) == 1) &&
+                          ((g_snes->ppu->bgmode & 0x30) == 0x30);
+    bool has_win = (g_snes && g_snes->ppu) &&
+                   ((g_snes->ppu->screenWindowed[0] != 0) || (g_snes->ppu->screenWindowed[1] != 0));
+    int clamp_h = (!s_original_mode && !menu_mosaic && hud_vis && is_mode1_16x16 && !has_win && s_frame_counter >= 60)
+                      ? 192
+                      : frame_h;
+    if (clamp_h > frame_h) clamp_h = frame_h;
+
+    for (int y = 0; y < clamp_h; y++) {
+        uint32_t *row = pixels + y * stride;
+        if (left_w > 0) {
+            memcpy(row, s_pillarbox_bar_gfx, (size_t)left_w * sizeof(uint32_t));
+        }
+        if (right_w > 0) {
+            memcpy(row + right_x, s_pillarbox_bar_gfx, (size_t)right_w * sizeof(uint32_t));
+        }
+    }
+}
+
 /* Write a BGRA/XRGB8888 framebuffer into a standard RGBA PNG file. */
 static bool SaveFramebufferPng(const char *path, const uint32_t *pixels, int stride, int frame_w, int frame_h)
 {
@@ -11960,6 +12312,114 @@ static void RenderInterpolatedSprites(uint32_t *pixels, int stride, int frame_w,
     }
 }
 
+static void DrawGameLoadStateCards(uint32_t *pixels, int stride, int frame_w, int frame_h,
+                                   int drawer_x, int drawer_w, int rx0, int rx1,
+                                   int view_top, int view_bot, int sel_row,
+                                   const SoeUiThemeColors *tc)
+{
+    int clip_y0 = view_top;
+    int clip_y1 = view_bot + 1;
+    int cap_h = s_menu_full_font ? 9 : 7;
+
+    for (int slot = 0; slot < 3; slot++) {
+        int card_x, card_y, card_w, card_h;
+        GetGameLoadCardRect(slot, drawer_x, drawer_w, s_game_scroll_y,
+                            &card_x, &card_y, &card_w, &card_h);
+        if (card_y + card_h <= view_top || card_y > view_bot) continue;
+
+        bool is_sel = (sel_row == GAME_OPT_LOAD_STATE_1 + slot);
+        bool has_state = SoeStateSlotExists(slot);
+
+        DrawThemedHighlightRectClipped(pixels, stride, clip_y0, clip_y1,
+                                       card_x, card_y, card_w, card_h, tc, is_sel);
+
+        int img_x, img_y, img_w, img_h;
+        GetGameLoadCardPreviewRect(card_x, card_y, card_w, card_h,
+                                   &img_x, &img_y, &img_w, &img_h);
+
+        /* Recessed dark frame with 1px inner border around the state screenshot */
+        DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1,
+                                       img_x, img_y, img_w, img_h, 6, 12, 26, 175);
+        DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1,
+                               img_x, img_y, img_w, img_h,
+                               is_sel ? tc->sel_brd_r : tc->inact_brd_r,
+                               is_sel ? tc->sel_brd_g : tc->inact_brd_g,
+                               is_sel ? tc->sel_brd_b : tc->inact_brd_b,
+                               is_sel ? 235 : 190);
+
+        int in_x = img_x + 1;
+        int in_y = img_y + 1;
+        int in_w = img_w - 2;
+        int in_h = img_h - 2;
+        bool drew_preview = false;
+
+        if (has_state && in_w > 0 && in_h > 0) {
+            UpdateStatePreviewInfo(slot);
+            if (s_state_preview[slot].valid) {
+                int fit_x, fit_y, fit_w, fit_h;
+                ComputeStatePreviewFittedRect(in_x, in_y, in_w, in_h,
+                                              s_state_preview[slot].src_w,
+                                              s_state_preview[slot].src_h,
+                                              &fit_x, &fit_y, &fit_w, &fit_h);
+                BlitStateFallbackThumbClipped(pixels, stride,
+                                              rx0, clip_y0, rx1, clip_y1,
+                                              slot, fit_x, fit_y, fit_w, fit_h);
+                int vis_x0 = (in_x < rx0) ? rx0 : in_x;
+                int vis_y0 = (in_y < clip_y0) ? clip_y0 : in_y;
+                int vis_x1 = (in_x + in_w > rx1) ? rx1 : (in_x + in_w);
+                int vis_y1 = (in_y + in_h > clip_y1) ? clip_y1 : (in_y + in_h);
+                if (s_reset_confirm == RESET_CONFIRM_NONE &&
+                    vis_x1 > vis_x0 && vis_y1 > vis_y0 && fit_w > 0 && fit_h > 0) {
+                    s_state_native_ov[slot].active = true;
+                    s_state_native_ov[slot].key = 0x100000000ULL +
+                                                  ((uint64_t)slot << 32) +
+                                                  s_state_thumb_gen[slot];
+                    s_state_native_ov[slot].x = (float)fit_x;
+                    s_state_native_ov[slot].y = (float)fit_y;
+                    s_state_native_ov[slot].w = (float)fit_w;
+                    s_state_native_ov[slot].h = (float)fit_h;
+                    s_state_native_ov[slot].clip_x = (float)vis_x0;
+                    s_state_native_ov[slot].clip_y = (float)vis_y0;
+                    s_state_native_ov[slot].clip_w = (float)(vis_x1 - vis_x0);
+                    s_state_native_ov[slot].clip_h = (float)(vis_y1 - vis_y0);
+                    s_state_native_ov[slot].fw = frame_w;
+                    s_state_native_ov[slot].fh = frame_h;
+                }
+                drew_preview = true;
+            }
+        }
+
+        if (!drew_preview && in_w > 8 && in_h > cap_h + 2) {
+            const char *ph = has_state ? "No Preview" : "Empty Slot";
+            int ph_w = MeasureSmallText(ph);
+            int ph_x = in_x + (in_w - ph_w) / 2;
+            int ph_y = in_y + (in_h - cap_h) / 2;
+            if (ph_y >= clip_y0 && ph_y + cap_h <= view_bot) {
+                DrawSmallText(pixels, stride, frame_h, ph_x, ph_y, ph, tc->muted_col);
+            }
+        }
+
+        /* Card caption bar: Slot label on left + Ready/Empty status on right */
+        int cap_y = img_y + img_h + 2;
+        if (cap_y >= clip_y0 && cap_y + cap_h <= view_bot) {
+            char left_buf[16];
+            snprintf(left_buf, sizeof(left_buf), "%sSlot %d", is_sel ? "> " : "", slot + 1);
+            const char *right_str = has_state ? "[Ready]" : "[Empty]";
+            if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 10) {
+                right_str = has_state ? "Ready" : "Empty";
+            }
+            if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 8) {
+                snprintf(left_buf, sizeof(left_buf), "Slot %d", slot + 1);
+            }
+            uint32_t left_col = is_sel ? 0xFFFFFFFFu : (has_state ? tc->sel_text_col : tc->muted_col);
+            uint32_t right_col = has_state ? (is_sel ? 0xFFFFFFFFu : 0xFF90FFB8u) : tc->muted_col;
+            DrawSmallText(pixels, stride, frame_h, card_x + 4, cap_y, left_buf, left_col);
+            int rw = MeasureSmallText(right_str);
+            DrawSmallText(pixels, stride, frame_h, card_x + card_w - rw - 4, cap_y, right_str, right_col);
+        }
+    }
+}
+
 /*
  * Present and compose the final output frame:
  * 1. Present PPU raster with optional subpixel camera interpolation.
@@ -11972,6 +12432,9 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                  int frame_w, int frame_h, double alpha)
 {
     s_warp_native_ov_active = false;
+    for (int s = 0; s < 3; s++) {
+        s_state_native_ov[s].active = false;
+    }
 
     uint16_t current_map = GetLoadedMapId();
     bool map_pillarboxed = s_original_mode || (s_map_pillarbox[current_map & 0xFF] == 0);
@@ -12034,7 +12497,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         ((uint64_t)(menu_mosaic ? 1u : 0u) << 57) |
         ((uint64_t)(s_original_mode ? 1u : 0u) << 58);
 
-    bool can_use_fx_cache = fx_active && !has_subpix_shift && !has_interp_sprites && !wp_active;
+    bool can_use_fx_cache = fx_active && !has_subpix_shift && !has_interp_sprites && !wp_active &&
+                            (s_pending_state_thumb_mask == 0);
     bool fx_cache_hit = can_use_fx_cache && s_fx_cache_valid &&
                         s_fx_cache_frame == s_frame_counter &&
                         s_fx_cache_gen == s_post_sim_gen &&
@@ -12074,6 +12538,38 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             SoeRenderProgrammaticDialogs((uint32_t *)dst, (int)(pitch / 4), frame_w, frame_h);
         }
         SoeRenderWindowPrefsOverlay((uint32_t *)dst, (int)(pitch / 4), frame_w, frame_h);
+
+        /* Capture clean pre-CRT/pre-menu save-state preview PNG(s) when requested */
+        if (s_pending_state_thumb_mask != 0 && frame_w > 0 && frame_h > 0) {
+            uint32_t *thumb_buf = (uint32_t *)malloc((size_t)frame_w * (size_t)frame_h * sizeof(uint32_t));
+            if (thumb_buf) {
+                int dst_stride = (int)(pitch / 4);
+                for (int y = 0; y < frame_h; y++) {
+                    memcpy(thumb_buf + y * frame_w,
+                           (const uint32_t *)dst + y * dst_stride,
+                           (size_t)frame_w * sizeof(uint32_t));
+                }
+                ApplyWidescreenPillarboxClamp(thumb_buf, frame_w, frame_w, frame_h,
+                                              extra, menu_mosaic, map_pillarboxed);
+                for (int s = 0; s < 3; s++) {
+                    if ((s_pending_state_thumb_mask & (uint8_t)(1u << s)) == 0) continue;
+                    char png_path[256], tmp_path[272];
+                    SoeStatePreviewPath(s, png_path, sizeof(png_path));
+                    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", png_path);
+                    if (SaveFramebufferPng(tmp_path, thumb_buf, frame_w, frame_w, frame_h)) {
+                        if (rename(tmp_path, png_path) != 0) {
+                            remove(png_path);
+                            if (rename(tmp_path, png_path) != 0) remove(tmp_path);
+                        }
+                        InvalidateStatePreviewCache(s);
+                    } else {
+                        remove(tmp_path);
+                    }
+                }
+                free(thumb_buf);
+            }
+            s_pending_state_thumb_mask = 0;
+        }
 
         /* 2. CRT filter effect */
         if (s_crt_preset != CRT_PRESET_OFF) {
@@ -12138,67 +12634,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
     }
 
     /* Apply algorithmic pillarboxes or map boundary clamping over extra widescreen tiles */
-    if (extra > 0) {
-        int clamp_left = 0;
-        int clamp_right = frame_w;
-
-        if (!menu_mosaic) {
-            if (s_original_mode || (s_pillarbox_enabled && map_pillarboxed)) {
-                clamp_left = extra;
-                clamp_right = extra + 256;
-            } else if (g_snes && g_snes->ppu) {
-                Ppu *ppu = g_snes->ppu;
-                int frame_left = (int)ppu->extraFrameLeft;
-                clamp_left = frame_left - (int)ppu->extraLeftCur;
-                clamp_right = frame_left + 256 + (int)ppu->extraRightCur;
-            } else {
-                clamp_left = extra - s_cur_left_space;
-                clamp_right = extra + 256 + s_cur_right_space;
-            }
-        }
-
-        if (clamp_left > 0 || clamp_right < frame_w) {
-            /* Embedded black bar graphic (128px wide, compiled into binary) used for both sides */
-            enum { SOE_PILLARBOX_BAR_W = 128 };
-            static uint32_t s_pillarbox_bar_gfx[SOE_PILLARBOX_BAR_W];
-            static bool s_pillarbox_bar_init = false;
-            if (!s_pillarbox_bar_init) {
-                for (int i = 0; i < SOE_PILLARBOX_BAR_W; i++) {
-                    s_pillarbox_bar_gfx[i] = 0xFF000000u;
-                }
-                s_pillarbox_bar_init = true;
-            }
-
-            int left_w = clamp_left;
-            if (left_w > frame_w) left_w = frame_w;
-            if (left_w > SOE_PILLARBOX_BAR_W) left_w = SOE_PILLARBOX_BAR_W;
-
-            int right_x = (clamp_right > 0 ? clamp_right : 0);
-            int right_w = frame_w - right_x;
-            if (right_w > SOE_PILLARBOX_BAR_W) right_w = SOE_PILLARBOX_BAR_W;
-
-            bool hud_vis = ((g_ram[0x0B29] & 0x03) != 0);
-            bool is_mode1_16x16 = (g_snes && g_snes->ppu) &&
-                                  ((g_snes->ppu->bgmode & 0x07) == 1) &&
-                                  ((g_snes->ppu->bgmode & 0x30) == 0x30);
-            bool has_win = (g_snes && g_snes->ppu) &&
-                           ((g_snes->ppu->screenWindowed[0] != 0) || (g_snes->ppu->screenWindowed[1] != 0));
-            int clamp_h = (!s_original_mode && !menu_mosaic && hud_vis && is_mode1_16x16 && !has_win && s_frame_counter >= 60)
-                              ? 192
-                              : frame_h;
-            if (clamp_h > frame_h) clamp_h = frame_h;
-
-            for (int y = 0; y < clamp_h; y++) {
-                uint32_t *row = (uint32_t *)dst + y * (int)(pitch / 4);
-                if (left_w > 0) {
-                    memcpy(row, s_pillarbox_bar_gfx, (size_t)left_w * sizeof(uint32_t));
-                }
-                if (right_w > 0) {
-                    memcpy(row + right_x, s_pillarbox_bar_gfx, (size_t)right_w * sizeof(uint32_t));
-                }
-            }
-        }
-    }
+    ApplyWidescreenPillarboxClamp((uint32_t *)dst, (int)(pitch / 4),
+                                  frame_w, frame_h, extra, menu_mosaic, map_pillarboxed);
 
     /* 3. Drawer slide animation: 20 px per frame transition (25% faster) */
     float menu_w = GetMenuWidth();
@@ -12319,11 +12756,16 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                                             tc.div_r, tc.div_g, tc.div_b, 185);
                 }
             }
+            DrawGameLoadStateCards(pixels, stride, frame_w, frame_h,
+                                   drawer_x, drawer_w, rx0, rx1,
+                                   g_view_top, g_view_bot, sel_row, &tc);
+
 #ifdef __ANDROID__
             for (int i = 0; i < GAME_OPT_EXIT_TO_DESKTOP; i++) {
 #else
             for (int i = 0; i < GAME_OPT_EXIT_TO_LAUNCHER; i++) {
 #endif
+                if (i >= GAME_OPT_LOAD_STATE_1 && i <= GAME_OPT_LOAD_STATE_3) continue;
                 int row_y = GetGameTabRowY(i) - s_game_scroll_y;
                 if (row_y < g_view_top || row_y + g_rh - 1 > g_view_bot) continue;
                 bool is_sel = (i == sel_row);
@@ -12348,14 +12790,6 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     int slot = i - GAME_OPT_SAVE_STATE_1;
                     snprintf(label_buf, sizeof(label_buf), "Save State Slot %d", slot + 1);
                     snprintf(val_buf, sizeof(val_buf), "%s", SoeStateSlotExists(slot) ? "[Saved]" : "[Empty]");
-                    break;
-                }
-                case GAME_OPT_LOAD_STATE_1:
-                case GAME_OPT_LOAD_STATE_2:
-                case GAME_OPT_LOAD_STATE_3: {
-                    int slot = i - GAME_OPT_LOAD_STATE_1;
-                    snprintf(label_buf, sizeof(label_buf), "Load State Slot %d", slot + 1);
-                    snprintf(val_buf, sizeof(val_buf), "%s", SoeStateSlotExists(slot) ? "[Ready]" : "[Empty]");
                     break;
                 }
                 case GAME_OPT_ORIGINAL_MODE:
@@ -13342,6 +13776,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
     /* 6. Render Floating Upper-Right Corner Debug Window (Active Theme + Ornate In-Game Frame) */
     if (dbg_stack) {
+        const int kDbgPanelAlphaBoost = 0;
         if (GetDebugToolsSlideFactor() > 0.001f) {
         int dbg_x, dbg_y, dbg_w, dbg_h;
         GetDebugWindowRect(frame_w, &dbg_x, &dbg_y, &dbg_w, &dbg_h);
@@ -13349,7 +13784,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         /* Active window backdrop (Glass theme or Classic $7E:0B15 pattern) tucked 3px inside the ornate border */
         DrawThemedWindowPanel(pixels, stride, frame_w, frame_h,
                               dbg_x, dbg_y, dbg_w, dbg_h,
-                              38, 3, true, true);
+                              kDbgPanelAlphaBoost, 3, true, true);
         /* Active in-game ornate dialog border frame ($7E:0B17) */
         DrawRomDialogFrame(pixels, stride, frame_w, frame_h,
                            dbg_x, dbg_y, dbg_w / 8, dbg_h / 8);
@@ -13369,7 +13804,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             s_dbg_selected_row = 0;
         }
 
-        const uint32_t kDbgCheckboxColor = 0xFF30E8C8u; /* Blue-green checkbox & mark */
+        const uint32_t kDbgCheckboxColor = 0xFF28B0ECu; /* Deeper blue checkbox & mark */
         for (int i = 0; i < DBG_TOTAL_COUNT; i++) {
             int row_y = dbg_start_y + i * dbg_row_h;
             bool is_sel = (i == s_dbg_selected_row);
@@ -13477,7 +13912,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
             DrawThemedWindowPanelFor(DIALOG_THEME_BLUE_GLASS, pixels, stride, frame_w, frame_h,
                                      jb_x, jb_y, jb_w, jb_h,
-                                     38, 3, true, true);
+                                     kDbgPanelAlphaBoost, 3, true, true);
             DrawRomDialogFrameForIndex(pixels, stride, frame_w, frame_h,
                                        jb_x, jb_y, jb_w / 8, jb_h / 8, 0x0Au);
 
@@ -13610,7 +14045,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
             DrawThemedWindowPanelFor(DIALOG_THEME_BLUE_GLASS, pixels, stride, frame_w, frame_h,
                                      kt_x, kt_y, kt_w, kt_h,
-                                     38, 3, true, true);
+                                     kDbgPanelAlphaBoost, 3, true, true);
             DrawRomDialogFrameForIndex(pixels, stride, frame_w, frame_h,
                                        kt_x, kt_y, kt_w / 8, kt_h / 8, 0x0Au);
 
@@ -13695,7 +14130,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
             DrawThemedWindowPanelFor(DIALOG_THEME_BLUE_GLASS, pixels, stride, frame_w, frame_h,
                                      wp_x, wp_y, wp_w, wp_h,
-                                     38, 3, true, true);
+                                     kDbgPanelAlphaBoost, 3, true, true);
             DrawRomDialogFrameForIndex(pixels, stride, frame_w, frame_h,
                                        wp_x, wp_y, wp_w / 8, wp_h / 8, 9u);
 
@@ -13790,7 +14225,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                                          &pv_x, &pv_y, &pv_w, &pv_h)) {
                 DrawThemedWindowPanelFor(DIALOG_THEME_BLUE_GLASS, pixels, stride, frame_w, frame_h,
                                          pv_x, pv_y, pv_w, pv_h,
-                                         38, 3, true, true);
+                                         kDbgPanelAlphaBoost, 3, true, true);
                 DrawRomDialogFrameForIndex(pixels, stride, frame_w, frame_h,
                                            pv_x, pv_y, pv_w / 8, pv_h / 8, 9u);
 
@@ -13864,7 +14299,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             DrawSemiTransparentRect(pixels, stride, frame_h, 0, 0, frame_w, frame_h, 0, 0, 0, 125);
             DrawThemedWindowPanel(pixels, stride, frame_w, frame_h,
                                   dlg_x, dlg_y, dlg_w, dlg_h,
-                                  38, 3, true, true);
+                                  kDbgPanelAlphaBoost, 3, true, true);
             DrawRomDialogFrame(pixels, stride, frame_w, frame_h, dlg_x, dlg_y, dlg_w / 8, dlg_h / 8);
 
             const char *warn_title = "!! WARNING !!";

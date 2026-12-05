@@ -56,6 +56,7 @@ void SoeSetHudPositionMode(SoeHudPositionMode mode);
 
 struct SnesNativeOverlay;
 int SoeGetNativeOverlay(struct SnesNativeOverlay *out);
+int SoeGetNativeOverlays(struct SnesNativeOverlay *out, int max_overlays);
 
 /* PPU frame hooks wired into SnesDesktopHostGame */
 void SoePrepareFrame(int dw, int dh, int *w, int *h);

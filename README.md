@@ -6,81 +6,17 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ---
 
-## Custom Soundtracks (FLAC / OGG / WAV / MP3 / MSU-1)
-
-Want to swap in one favorite remix, replace a few boss themes, or play the entire game with an orchestral or MSU-1 soundtrack? **No converters, no patching, and no config files required** — just drop your audio files into the `soundtracks/` folder and hit Play.
-
-Evertopia automatically isolates background music from the SNES SPC700 sound chip, so **every gameplay sound effect** (sword swings, dog barks, alchemy casts, menu beeps) stays 100% intact while your custom tracks fade in, fade out, and pause right alongside the game.
-
-### Quick Start (30-Second Setup)
-
-When you launch Evertopia, it automatically creates a `soundtracks/` folder (inside your main extracted Evertopia folder on Setup Packs, or right beside the `Evertopia` binary on standalone builds) with **`README.txt`** and **`TRACKLIST.txt`** inside:
-
-1. **Find the song number** in `soundtracks/TRACKLIST.txt` (common examples: **`00`** = *Machinery* / opening scroll & lightning Title Screen, **`36`** = *Staff Roll* / attract demo & credits, **`21`** = *Main Title* / File Select & Name Entry, **`08`** = *Southern Jungle*, **`16`** = *Major Enemy*).
-2. **Rename your audio file so it starts with that number** — anything after the number is optional:
-   - `00.mp3` *(replaces the opening mechanical/Title Screen track!)*
-   - `21 - Main Title.flac` *(or `File Select Menu.wav` — replaces File Select & Name Entry!)*
-   - `08_Southern_Jungle.ogg` *(works!)*
-   - `0x15.wav` *(hex IDs work too!)*
-   - `Main Title.flac` *(exact song titles work too!)*
-   - `soe_msu-21.pcm` *(SNES MSU-1 `.pcm` files work natively!)*
-3. **Drop the file into `soundtracks/` (or a pack subfolder like `soundtracks/MyPack/`) and play!**
-   - Any track you don't replace automatically keeps playing the original SNES music — partial packs work out of the box.
-   - If you place tracks inside a subfolder pack without loose files in `soundtracks/`, Evertopia **automatically activates the first populated subfolder pack** on launch.
-   - If a file is ever corrupt or unreadable, Evertopia won't crash; it simply logs a warning and falls back to the original SNES track.
-
-**Supported formats:** `.flac`, `.ogg`, `.wav`, `.pcm` (SNES MSU-1), and `.mp3`.
-If you put multiple formats of the same track in the same folder, Evertopia automatically picks the highest quality: **`FLAC → OGG → WAV → PCM (MSU-1) → MP3`**.
-
-> **Volume Tip:** Modern mastered FLACs and MP3s are often louder than raw 1995 SNES audio. Evertopia defaults **Custom Music Volume** to **70%** to balance the mix, and you can dial it anywhere from `0%` to `150%` live in **Settings → Audio Options → Custom Music Volume**.
-
-### Multiple Soundtrack Packs & Live Switching (Optional)
-
-Want to keep several soundtracks installed and flip between them mid-game? Just give each soundtrack its own subfolder inside `soundtracks/`:
-
-```text
-soundtracks/
-├── Orchestral/
-│   ├── 00 - Machinery.flac
-│   ├── 21 - Main Title.flac
-│   └── 08 - Southern Jungle.flac
-└── Chiptune_Remix/
-    └── 08.ogg
-```
-
-Open the in-game menu (`F1` / `Esc` / `LT`) → **Audio Options**:
-- **Soundtrack Pack:** Switch live between **`Default (soundtracks/)`**, **`Original (SPC)`**, and any subfolder pack — no restart needed!
-- **Custom Music Volume:** Independently adjust custom soundtrack loudness without changing SFX volume.
-- **Rescan Soundtrack Packs:** Pick up newly added songs or folders while the game is still running (and refresh `TRACKLIST.txt` + `README.txt`).
-
-You can also preview any original or custom track right inside the **In-Game Jukebox** (Debug Overlay `F2` / `RT` → **Jukebox**), which shows all **69 named tracks** along with whether each track is playing **`[Original SPC]`** or **`[Custom: FLAC/OGG/WAV/PCM/MP3]`**. When a custom track is active, the Debug HUD song readout displays its decimal ID in green with the format tag (for example, **`00 Machinery [MP3]`**).
-
-### Where Is `soundtracks/` Located?
-- **Linux & Windows (Setup Pack):** Inside your main extracted Evertopia folder alongside `Configs/`, `README.md`, and the launcher (e.g. `SecretOfEvermore-Evertopia/soundtracks/`). *(Standalone builds and `build/soundtracks/` also work automatically.)*
-- **Android:** Inside Evertopia's accessible app folder: `Android/data/com.evertopia.app/files/soundtracks/` (accessible via USB or Android file managers — no root or extra permissions required).
-
-### Advanced: Custom Loop Points & Per-Track Volume (Optional)
-
-By default, custom songs loop seamlessly from end to start (and short fanfares like *Item Fanfare*, *Victory Fanfare*, *Good Night*, and *Game Over* play once). If your track has an intro you only want to hear once, Evertopia supports three seamless looping methods:
-
-1. **Embedded Audio Tags (OGG / FLAC):** Automatically reads standard `LOOPSTART` and `LOOPLENGTH` (or `LOOPEND`) tags in PCM sample frames (the same standard used across RPG Maker, Godot, and MSU-1 communities).
-2. **SNES MSU-1 (`.pcm`):** Automatically reads the standard 8-byte `MSU1` header and sample-accurate 32-bit loop point (44.1 kHz 16-bit stereo PCM).
-3. **Optional `pack.json` (Any Format):** Drop a small `pack.json` file into `soundtracks/` or your pack subfolder to set loop points (in seconds like `4.25` or exact PCM sample frames), one-shot playback (`"loop": false`), or per-track volume trim (`"gain_db"`):
-
-```json
-{
-  "08": {
-    "loop": true,
-    "loop_start": 4.25,
-    "loop_end": 128.5,
-    "gain_db": -3.0
-  }
-}
-```
-
----
-
 ## What's New
+
+### v1.1.5
+- **Save-State Preview Screenshots & Load State Card Grid:**
+  - Saving a state (via `F5`–`F7` hotkeys or **Settings → Game → SAVE STATE**) now automatically saves a clean, scanline-free `.png` screenshot beside the save file (`saves/evermore.state1.png`–`.state3.png`) immediately after gameplay/widescreen rendering — even when CRT/Bloom shaders or the slide-out Settings menu are open.
+  - Replaced the **Settings → Game → LOAD STATE** rows with **3 side-by-side preview cards** showing each saved slot's screenshot at crisp native display resolution via an expanded 4-slot scissored native overlay pipeline across SDL3 and OpenGL (`SnesNativeOverlay` / `get_native_overlays`, with an area-averaged CPU thumbnail fallback).
+  - Supports proper aspect-ratio fitting (`4:3`, `16:9`, `21:9`), theme-tinted selection borders, Left/Right D-pad/keyboard and mouse card navigation, seamless top-edge scroll clipping, `[Ready]` / `[Empty]` status badges, `Empty Slot` / `No Preview` states, and tuned card layouts across both Compact (`6px`) and Full Size (`8px`) menu fonts.
+- **More Translucent Menus & Darker Blue Debug Checkboxes:**
+  - Lowered the slide-out Settings frosted glass background opacity by 15% and increased **Debug Tools** transparency so more of the game stays visible behind open menus.
+  - Updated **Debug Tools** checkbox outlines and checkmarks (`[ ]` / `X`) to a darker, deeper blue while keeping label text bright and readable.
+- **All Platforms Updated (`v1.1.5`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10105`), and Windows x64 Setup Pack.
 
 ### v1.1.4
 - **Double EXP (2x) Cheat Added to Debug/Cheat Menu:**
@@ -231,6 +167,80 @@ By default, custom songs loop seamlessly from end to start (and short fanfares l
 
 ### v0.6.0
 - **Initial Linux Setup Pack Release:** Native `snesrecomp` PC port with true 16:9 / 21:9 widescreen, extended Mode 4 stone-mosaic menus, CRT/Bloom shaders, custom glass dialog themes, save-state & rewind browsers, and per-map pillarbox editor.
+
+---
+
+## Custom Soundtracks (FLAC / OGG / WAV / MP3 / MSU-1)
+
+Want to swap in one favorite remix, replace a few boss themes, or play the entire game with an orchestral or MSU-1 soundtrack? **No converters, no patching, and no config files required** — just drop your audio files into the `soundtracks/` folder and hit Play.
+
+Evertopia automatically isolates background music from the SNES SPC700 sound chip, so **every gameplay sound effect** (sword swings, dog barks, alchemy casts, menu beeps) stays 100% intact while your custom tracks fade in, fade out, and pause right alongside the game.
+
+### Quick Start (30-Second Setup)
+
+When you launch Evertopia, it automatically creates a `soundtracks/` folder (inside your main extracted Evertopia folder on Setup Packs, or right beside the `Evertopia` binary on standalone builds) with **`README.txt`** and **`TRACKLIST.txt`** inside:
+
+1. **Find the song number** in `soundtracks/TRACKLIST.txt` (common examples: **`00`** = *Machinery* / opening scroll & lightning Title Screen, **`36`** = *Staff Roll* / attract demo & credits, **`21`** = *Main Title* / File Select & Name Entry, **`08`** = *Southern Jungle*, **`16`** = *Major Enemy*).
+2. **Rename your audio file so it starts with that number** — anything after the number is optional:
+   - `00.mp3` *(replaces the opening mechanical/Title Screen track!)*
+   - `21 - Main Title.flac` *(or `File Select Menu.wav` — replaces File Select & Name Entry!)*
+   - `08_Southern_Jungle.ogg` *(works!)*
+   - `0x15.wav` *(hex IDs work too!)*
+   - `Main Title.flac` *(exact song titles work too!)*
+   - `soe_msu-21.pcm` *(SNES MSU-1 `.pcm` files work natively!)*
+3. **Drop the file into `soundtracks/` (or a pack subfolder like `soundtracks/MyPack/`) and play!**
+   - Any track you don't replace automatically keeps playing the original SNES music — partial packs work out of the box.
+   - If you place tracks inside a subfolder pack without loose files in `soundtracks/`, Evertopia **automatically activates the first populated subfolder pack** on launch.
+   - If a file is ever corrupt or unreadable, Evertopia won't crash; it simply logs a warning and falls back to the original SNES track.
+
+**Supported formats:** `.flac`, `.ogg`, `.wav`, `.pcm` (SNES MSU-1), and `.mp3`.
+If you put multiple formats of the same track in the same folder, Evertopia automatically picks the highest quality: **`FLAC → OGG → WAV → PCM (MSU-1) → MP3`**.
+
+> **Volume Tip:** Modern mastered FLACs and MP3s are often louder than raw 1995 SNES audio. Evertopia defaults **Custom Music Volume** to **70%** to balance the mix, and you can dial it anywhere from `0%` to `150%` live in **Settings → Audio Options → Custom Music Volume**.
+
+### Multiple Soundtrack Packs & Live Switching (Optional)
+
+Want to keep several soundtracks installed and flip between them mid-game? Just give each soundtrack its own subfolder inside `soundtracks/`:
+
+```text
+soundtracks/
+├── Orchestral/
+│   ├── 00 - Machinery.flac
+│   ├── 21 - Main Title.flac
+│   └── 08 - Southern Jungle.flac
+└── Chiptune_Remix/
+    └── 08.ogg
+```
+
+Open the in-game menu (`F1` / `Esc` / `LT`) → **Audio Options**:
+- **Soundtrack Pack:** Switch live between **`Default (soundtracks/)`**, **`Original (SPC)`**, and any subfolder pack — no restart needed!
+- **Custom Music Volume:** Independently adjust custom soundtrack loudness without changing SFX volume.
+- **Rescan Soundtrack Packs:** Pick up newly added songs or folders while the game is still running (and refresh `TRACKLIST.txt` + `README.txt`).
+
+You can also preview any original or custom track right inside the **In-Game Jukebox** (Debug Overlay `F2` / `RT` → **Jukebox**), which shows all **69 named tracks** along with whether each track is playing **`[Original SPC]`** or **`[Custom: FLAC/OGG/WAV/PCM/MP3]`**. When a custom track is active, the Debug HUD song readout displays its decimal ID in green with the format tag (for example, **`00 Machinery [MP3]`**).
+
+### Where Is `soundtracks/` Located?
+- **Linux & Windows (Setup Pack):** Inside your main extracted Evertopia folder alongside `Configs/`, `README.md`, and the launcher (e.g. `SecretOfEvermore-Evertopia/soundtracks/`). *(Standalone builds and `build/soundtracks/` also work automatically.)*
+- **Android:** Inside Evertopia's accessible app folder: `Android/data/com.evertopia.app/files/soundtracks/` (accessible via USB or Android file managers — no root or extra permissions required).
+
+### Advanced: Custom Loop Points & Per-Track Volume (Optional)
+
+By default, custom songs loop seamlessly from end to start (and short fanfares like *Item Fanfare*, *Victory Fanfare*, *Good Night*, and *Game Over* play once). If your track has an intro you only want to hear once, Evertopia supports three seamless looping methods:
+
+1. **Embedded Audio Tags (OGG / FLAC):** Automatically reads standard `LOOPSTART` and `LOOPLENGTH` (or `LOOPEND`) tags in PCM sample frames (the same standard used across RPG Maker, Godot, and MSU-1 communities).
+2. **SNES MSU-1 (`.pcm`):** Automatically reads the standard 8-byte `MSU1` header and sample-accurate 32-bit loop point (44.1 kHz 16-bit stereo PCM).
+3. **Optional `pack.json` (Any Format):** Drop a small `pack.json` file into `soundtracks/` or your pack subfolder to set loop points (in seconds like `4.25` or exact PCM sample frames), one-shot playback (`"loop": false`), or per-track volume trim (`"gain_db"`):
+
+```json
+{
+  "08": {
+    "loop": true,
+    "loop_start": 4.25,
+    "loop_end": 128.5,
+    "gain_db": -3.0
+  }
+}
+```
 
 ---
 

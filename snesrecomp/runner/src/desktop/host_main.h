@@ -68,6 +68,9 @@ typedef struct SnesNativeOverlay {
   int frame_w, frame_h;   /* Logical SNES frame size (e.g. 342x224, 426x224) */
   int preserve_aspect;    /* 1 = fit preserving image aspect ratio in PC pixels */
   uint8_t alpha;          /* 0..255 */
+  int has_clip;           /* 1 = clip against clip_x/y/w/h instead of snes_x/y/w/h */
+  float clip_x, clip_y;   /* Optional clip rect in SNES frame coordinates */
+  float clip_w, clip_h;
 } SnesNativeOverlay;
 
 typedef struct SnesDesktopHostGame {
@@ -248,6 +251,9 @@ typedef struct SnesDesktopHostGame {
    * resolution after the SNES frame (both OpenGL and SDL presenters).
    * Return nonzero and populate *out when active. */
   int (*get_native_overlay)(SnesNativeOverlay *out);
+  /* Optional multi-overlay variant (up to max_overlays entries). When NULL,
+   * the host falls back to get_native_overlay. */
+  int (*get_native_overlays)(SnesNativeOverlay *out, int max_overlays);
 } SnesDesktopHostGame;
 
 /* The whole program. Returns the process exit code. */

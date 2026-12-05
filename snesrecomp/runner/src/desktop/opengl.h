@@ -25,6 +25,7 @@ void snesrecomp_opengl_set_viewport(void (*compute)(int, int, int, int,
 
 struct SnesNativeOverlay;
 void snesrecomp_opengl_set_native_overlay_cb(int (*cb)(struct SnesNativeOverlay *));
+void snesrecomp_opengl_set_native_overlays_cb(int (*cb)(struct SnesNativeOverlay *, int));
 
 /* Capture the next fully composited OpenGL frame to screenshots/*.bmp. */
 void OpenGLRenderer_RequestScreenshot(void);

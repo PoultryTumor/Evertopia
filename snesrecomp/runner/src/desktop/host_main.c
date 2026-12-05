@@ -2792,9 +2792,13 @@ static int g_texture_idx;
 static bool g_texture_locked;
 static SDL_Rect g_sdl_renderer_rect;
 static SDL_Rect g_sdl_present_rect;
-static SDL_Texture *g_sdl_ov_tex;
-static uint64_t g_sdl_ov_key;
-static int g_sdl_ov_w, g_sdl_ov_h;
+enum { kMaxSdlNativeOverlays = 4 };
+typedef struct SdlNativeOverlaySlot {
+  SDL_Texture *tex;
+  uint64_t key;
+  int w, h;
+} SdlNativeOverlaySlot;
+static SdlNativeOverlaySlot g_sdl_ov_slots[kMaxSdlNativeOverlays];
 
 static bool SdlRenderer_Init(SDL_Window *window) {
   (void)window;
@@ -2862,13 +2866,12 @@ static void SdlRenderer_Destroy(void) {
   g_texture_width = 0;
   g_texture_height = 0;
   g_texture_idx = 0;
-  if (g_sdl_ov_tex) {
-    SDL_DestroyTexture(g_sdl_ov_tex);
-    g_sdl_ov_tex = NULL;
+  for (int i = 0; i < kMaxSdlNativeOverlays; i++) {
+    if (g_sdl_ov_slots[i].tex) {
+      SDL_DestroyTexture(g_sdl_ov_slots[i].tex);
+    }
+    memset(&g_sdl_ov_slots[i], 0, sizeof(g_sdl_ov_slots[i]));
   }
-  g_sdl_ov_key = 0;
-  g_sdl_ov_w = 0;
-  g_sdl_ov_h = 0;
   if (g_renderer) {
     SDL_DestroyRenderer(g_renderer);
     g_renderer = NULL;
@@ -2931,79 +2934,106 @@ static void SdlRenderer_BeginDraw(int width, int height, uint8 **pixels, int *pi
 }
 
 static void DrawNativeOverlaySdl(void) {
-  if (!g_renderer || !g_game || !g_game->get_native_overlay ||
+  if (!g_renderer || !g_game ||
+      (!g_game->get_native_overlays && !g_game->get_native_overlay) ||
       g_sdl_present_rect.w <= 0 || g_sdl_present_rect.h <= 0) {
     return;
   }
-  SnesNativeOverlay ov;
-  memset(&ov, 0, sizeof(ov));
-  if (!g_game->get_native_overlay(&ov)) return;
-  if (ov.image_key == 0 || !ov.image_path || !ov.image_path[0] ||
-      ov.snes_w <= 0.0f || ov.snes_h <= 0.0f ||
-      ov.frame_w <= 0 || ov.frame_h <= 0 || ov.alpha == 0) {
-    return;
+  SnesNativeOverlay ovs[kMaxSdlNativeOverlays];
+  memset(ovs, 0, sizeof(ovs));
+  int count = 0;
+  if (g_game->get_native_overlays) {
+    count = g_game->get_native_overlays(ovs, kMaxSdlNativeOverlays);
+  } else if (g_game->get_native_overlay(&ovs[0])) {
+    count = 1;
   }
+  if (count <= 0) return;
+  if (count > kMaxSdlNativeOverlays) count = kMaxSdlNativeOverlays;
 
-  if (ov.image_key != g_sdl_ov_key) {
-    g_sdl_ov_key = ov.image_key;
-    if (g_sdl_ov_tex) {
-      SDL_DestroyTexture(g_sdl_ov_tex);
-      g_sdl_ov_tex = NULL;
+  for (int i = 0; i < count; i++) {
+    const SnesNativeOverlay *ov = &ovs[i];
+    if (ov->image_key == 0 || !ov->image_path || !ov->image_path[0] ||
+        ov->snes_w <= 0.0f || ov->snes_h <= 0.0f ||
+        ov->frame_w <= 0 || ov->frame_h <= 0 || ov->alpha == 0) {
+      continue;
     }
-    g_sdl_ov_w = 0;
-    g_sdl_ov_h = 0;
-    int iw = 0, ih = 0, comp = 0;
-    unsigned char *rgba = stbi_load(ov.image_path, &iw, &ih, &comp, 4);
-    if (rgba && iw > 0 && ih > 0) {
-      g_sdl_ov_tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32,
-                                       SDL_TEXTUREACCESS_STATIC, iw, ih);
-      if (g_sdl_ov_tex) {
-        SDL_UpdateTexture(g_sdl_ov_tex, NULL, rgba, iw * 4);
-        SDL_SetTextureBlendMode(g_sdl_ov_tex, SDL_BLENDMODE_BLEND);
-        snesrecomp_sdl_set_texture_linear(g_sdl_ov_tex, true);
-        g_sdl_ov_w = iw;
-        g_sdl_ov_h = ih;
+
+    SdlNativeOverlaySlot *slot = &g_sdl_ov_slots[i];
+    if (ov->image_key != slot->key) {
+      slot->key = ov->image_key;
+      if (slot->tex) {
+        SDL_DestroyTexture(slot->tex);
+        slot->tex = NULL;
       }
+      slot->w = 0;
+      slot->h = 0;
+      int iw = 0, ih = 0, comp = 0;
+      unsigned char *rgba = stbi_load(ov->image_path, &iw, &ih, &comp, 4);
+      if (rgba && iw > 0 && ih > 0) {
+        slot->tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_RGBA32,
+                                      SDL_TEXTUREACCESS_STATIC, iw, ih);
+        if (slot->tex) {
+          SDL_UpdateTexture(slot->tex, NULL, rgba, iw * 4);
+          SDL_SetTextureBlendMode(slot->tex, SDL_BLENDMODE_BLEND);
+          snesrecomp_sdl_set_texture_linear(slot->tex, true);
+          slot->w = iw;
+          slot->h = ih;
+        }
+      }
+      if (rgba) stbi_image_free(rgba);
     }
-    if (rgba) stbi_image_free(rgba);
+    if (!slot->tex || slot->w <= 0 || slot->h <= 0) continue;
+
+    float box_x = (float)g_sdl_present_rect.x +
+                  (ov->snes_x * (float)g_sdl_present_rect.w) / (float)ov->frame_w;
+    float box_y = (float)g_sdl_present_rect.y +
+                  (ov->snes_y * (float)g_sdl_present_rect.h) / (float)ov->frame_h;
+    float box_w = (ov->snes_w * (float)g_sdl_present_rect.w) / (float)ov->frame_w;
+    float box_h = (ov->snes_h * (float)g_sdl_present_rect.h) / (float)ov->frame_h;
+
+    float draw_x = box_x, draw_y = box_y, draw_w = box_w, draw_h = box_h;
+    if (ov->preserve_aspect) {
+      float sx = box_w / (float)slot->w;
+      float sy = box_h / (float)slot->h;
+      float sc = (sx < sy) ? sx : sy;
+      draw_w = (float)slot->w * sc;
+      draw_h = (float)slot->h * sc;
+      draw_x = box_x + (box_w - draw_w) * 0.5f;
+      draw_y = box_y + (box_h - draw_h) * 0.5f;
+    }
+
+    float clip_sx = ov->has_clip ? ov->clip_x : ov->snes_x;
+    float clip_sy = ov->has_clip ? ov->clip_y : ov->snes_y;
+    float clip_sw = ov->has_clip ? ov->clip_w : ov->snes_w;
+    float clip_sh = ov->has_clip ? ov->clip_h : ov->snes_h;
+    if (clip_sw <= 0.0f || clip_sh <= 0.0f) continue;
+
+    float cbox_x = (float)g_sdl_present_rect.x +
+                   (clip_sx * (float)g_sdl_present_rect.w) / (float)ov->frame_w;
+    float cbox_y = (float)g_sdl_present_rect.y +
+                   (clip_sy * (float)g_sdl_present_rect.h) / (float)ov->frame_h;
+    float cbox_w = (clip_sw * (float)g_sdl_present_rect.w) / (float)ov->frame_w;
+    float cbox_h = (clip_sh * (float)g_sdl_present_rect.h) / (float)ov->frame_h;
+
+    SDL_Rect clip_rect;
+    clip_rect.x = (int)floorf(cbox_x);
+    clip_rect.y = (int)floorf(cbox_y);
+    clip_rect.w = (int)ceilf(cbox_x + cbox_w) - clip_rect.x;
+    clip_rect.h = (int)ceilf(cbox_y + cbox_h) - clip_rect.y;
+    if (clip_rect.w <= 0 || clip_rect.h <= 0) continue;
+
+    SDL_Rect dst_rect;
+    dst_rect.x = (int)lroundf(draw_x);
+    dst_rect.y = (int)lroundf(draw_y);
+    dst_rect.w = (int)lroundf(draw_w);
+    dst_rect.h = (int)lroundf(draw_h);
+    if (dst_rect.w <= 0 || dst_rect.h <= 0) continue;
+
+    SDL_SetTextureAlphaMod(slot->tex, ov->alpha);
+    SDL_SetRenderClipRect(g_renderer, &clip_rect);
+    snesrecomp_sdl_render_texture(g_renderer, slot->tex, NULL, &dst_rect);
+    SDL_SetRenderClipRect(g_renderer, NULL);
   }
-  if (!g_sdl_ov_tex || g_sdl_ov_w <= 0 || g_sdl_ov_h <= 0) return;
-
-  float box_x = (float)g_sdl_present_rect.x +
-                (ov.snes_x * (float)g_sdl_present_rect.w) / (float)ov.frame_w;
-  float box_y = (float)g_sdl_present_rect.y +
-                (ov.snes_y * (float)g_sdl_present_rect.h) / (float)ov.frame_h;
-  float box_w = (ov.snes_w * (float)g_sdl_present_rect.w) / (float)ov.frame_w;
-  float box_h = (ov.snes_h * (float)g_sdl_present_rect.h) / (float)ov.frame_h;
-
-  float draw_x = box_x, draw_y = box_y, draw_w = box_w, draw_h = box_h;
-  if (ov.preserve_aspect) {
-    float sx = box_w / (float)g_sdl_ov_w;
-    float sy = box_h / (float)g_sdl_ov_h;
-    float sc = (sx < sy) ? sx : sy;
-    draw_w = (float)g_sdl_ov_w * sc;
-    draw_h = (float)g_sdl_ov_h * sc;
-    draw_x = box_x + (box_w - draw_w) * 0.5f;
-    draw_y = box_y + (box_h - draw_h) * 0.5f;
-  }
-
-  SDL_Rect clip_rect;
-  clip_rect.x = (int)floorf(box_x);
-  clip_rect.y = (int)floorf(box_y);
-  clip_rect.w = (int)ceilf(box_x + box_w) - clip_rect.x;
-  clip_rect.h = (int)ceilf(box_y + box_h) - clip_rect.y;
-  if (clip_rect.w <= 0 || clip_rect.h <= 0) return;
-
-  SDL_Rect dst_rect;
-  dst_rect.x = (int)lroundf(draw_x);
-  dst_rect.y = (int)lroundf(draw_y);
-  dst_rect.w = (int)lroundf(draw_w);
-  dst_rect.h = (int)lroundf(draw_h);
-  if (dst_rect.w <= 0 || dst_rect.h <= 0) return;
-
-  SDL_SetRenderClipRect(g_renderer, &clip_rect);
-  snesrecomp_sdl_render_texture(g_renderer, g_sdl_ov_tex, NULL, &dst_rect);
-  SDL_SetRenderClipRect(g_renderer, NULL);
 }
 
 static void SdlRenderer_EndDraw(void) {
@@ -4398,6 +4428,7 @@ int snesrecomp_desktop_main(const SnesDesktopHostGame *game, int argc, char **ar
     snesrecomp_opengl_set_vsync(VSyncInterval());
     snesrecomp_opengl_set_triple_buffering(g_config.triple_buffering ? 1 : 0);
     snesrecomp_opengl_set_native_overlay_cb(game->get_native_overlay);
+    snesrecomp_opengl_set_native_overlays_cb(game->get_native_overlays);
     OpenGLRenderer_Create(&g_renderer_funcs);
   } else
 #endif

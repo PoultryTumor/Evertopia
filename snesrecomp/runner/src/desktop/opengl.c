@@ -90,10 +90,15 @@ extern void MkDir(const char *s);
 static int g_vsync_override;
 static bool g_vsync_set;
 static void (*g_compute_viewport)(int, int, int, int, SnesDisplayViewport *);
+enum { kMaxGlNativeOverlays = 4 };
+typedef struct GlNativeOverlaySlot {
+  GLuint tex;
+  uint64_t key;
+  int w, h;
+} GlNativeOverlaySlot;
 static int (*g_native_overlay_cb)(SnesNativeOverlay *);
-static GLuint g_native_ov_tex;
-static uint64_t g_native_ov_key;
-static int g_native_ov_w, g_native_ov_h;
+static int (*g_native_overlays_cb)(SnesNativeOverlay *, int);
+static GlNativeOverlaySlot g_native_ov_slots[kMaxGlNativeOverlays];
 
 void snesrecomp_opengl_set_viewport(void (*compute)(int, int, int, int,
                                                    SnesDisplayViewport *)) {
@@ -102,6 +107,10 @@ void snesrecomp_opengl_set_viewport(void (*compute)(int, int, int, int,
 
 void snesrecomp_opengl_set_native_overlay_cb(int (*cb)(SnesNativeOverlay *)) {
   g_native_overlay_cb = cb;
+}
+
+void snesrecomp_opengl_set_native_overlays_cb(int (*cb)(SnesNativeOverlay *, int)) {
+  g_native_overlays_cb = cb;
 }
 
 static SDL_GLContext g_context;
@@ -340,13 +349,12 @@ static void OpenGLRenderer_Destroy(void) {
     g_vbo = 0;
   }
   glDeleteTextures(1, &g_texture.gl_texture); memset(&g_texture, 0, sizeof(g_texture));
-  if (g_native_ov_tex) {
-    glDeleteTextures(1, &g_native_ov_tex);
-    g_native_ov_tex = 0;
+  for (int i = 0; i < kMaxGlNativeOverlays; i++) {
+    if (g_native_ov_slots[i].tex) {
+      glDeleteTextures(1, &g_native_ov_slots[i].tex);
+    }
+    memset(&g_native_ov_slots[i], 0, sizeof(g_native_ov_slots[i]));
   }
-  g_native_ov_key = 0;
-  g_native_ov_w = 0;
-  g_native_ov_h = 0;
   glDeleteProgram(g_program); g_program = 0;
   glDeleteProgram(g_flash_program); g_flash_program = 0;
   glDeleteVertexArrays(1, &g_VAO); g_VAO = 0;
@@ -481,89 +489,113 @@ static void OpenGLRenderer_BeginDraw(int width, int height, uint8 **pixels, int 
 }
 
 static void DrawNativeOverlayGl(const SnesDisplayViewport *vp, int drawable_width, int drawable_height) {
-  if (!g_native_overlay_cb || !vp || vp->width <= 0 || vp->height <= 0) return;
-  SnesNativeOverlay ov;
-  memset(&ov, 0, sizeof(ov));
-  if (!g_native_overlay_cb(&ov)) return;
-  if (ov.image_key == 0 || !ov.image_path || !ov.image_path[0] ||
-      ov.snes_w <= 0.0f || ov.snes_h <= 0.0f ||
-      ov.frame_w <= 0 || ov.frame_h <= 0 || ov.alpha == 0) {
-    return;
+  if ((!g_native_overlays_cb && !g_native_overlay_cb) || !vp || vp->width <= 0 || vp->height <= 0) return;
+  SnesNativeOverlay ovs[kMaxGlNativeOverlays];
+  memset(ovs, 0, sizeof(ovs));
+  int count = 0;
+  if (g_native_overlays_cb) {
+    count = g_native_overlays_cb(ovs, kMaxGlNativeOverlays);
+  } else if (g_native_overlay_cb && g_native_overlay_cb(&ovs[0])) {
+    count = 1;
   }
+  if (count <= 0) return;
+  if (count > kMaxGlNativeOverlays) count = kMaxGlNativeOverlays;
 
-  if (ov.image_key != g_native_ov_key) {
-    g_native_ov_key = ov.image_key;
-    g_native_ov_w = 0;
-    g_native_ov_h = 0;
-    int iw = 0, ih = 0, comp = 0;
-    unsigned char *rgba = stbi_load(ov.image_path, &iw, &ih, &comp, 4);
-    if (rgba && iw > 0 && ih > 0) {
-      if (!g_native_ov_tex) glGenTextures(1, &g_native_ov_tex);
-      glActiveTexture(GL_TEXTURE0);
-      glBindTexture(GL_TEXTURE_2D, g_native_ov_tex);
-      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, iw, ih, 0,
-                   GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-      glGenerateMipmap(GL_TEXTURE_2D);
-      g_native_ov_w = iw;
-      g_native_ov_h = ih;
+  for (int i = 0; i < count; i++) {
+    const SnesNativeOverlay *ov = &ovs[i];
+    if (ov->image_key == 0 || !ov->image_path || !ov->image_path[0] ||
+        ov->snes_w <= 0.0f || ov->snes_h <= 0.0f ||
+        ov->frame_w <= 0 || ov->frame_h <= 0 || ov->alpha == 0) {
+      continue;
     }
-    if (rgba) stbi_image_free(rgba);
+
+    GlNativeOverlaySlot *slot = &g_native_ov_slots[i];
+    if (ov->image_key != slot->key) {
+      slot->key = ov->image_key;
+      slot->w = 0;
+      slot->h = 0;
+      int iw = 0, ih = 0, comp = 0;
+      unsigned char *rgba = stbi_load(ov->image_path, &iw, &ih, &comp, 4);
+      if (rgba && iw > 0 && ih > 0) {
+        if (!slot->tex) glGenTextures(1, &slot->tex);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, slot->tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, iw, ih, 0,
+                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        slot->w = iw;
+        slot->h = ih;
+      }
+      if (rgba) stbi_image_free(rgba);
+    }
+    if (!slot->tex || slot->w <= 0 || slot->h <= 0) continue;
+
+    float box_x = (float)vp->x + (ov->snes_x * (float)vp->width) / (float)ov->frame_w;
+    float box_top = (float)(drawable_height - (vp->y + vp->height)) +
+                    (ov->snes_y * (float)vp->height) / (float)ov->frame_h;
+    float box_w = (ov->snes_w * (float)vp->width) / (float)ov->frame_w;
+    float box_h = (ov->snes_h * (float)vp->height) / (float)ov->frame_h;
+
+    float draw_x = box_x, draw_top = box_top, draw_w = box_w, draw_h = box_h;
+    if (ov->preserve_aspect) {
+      float sx = box_w / (float)slot->w;
+      float sy = box_h / (float)slot->h;
+      float sc = (sx < sy) ? sx : sy;
+      draw_w = (float)slot->w * sc;
+      draw_h = (float)slot->h * sc;
+      draw_x = box_x + (box_w - draw_w) * 0.5f;
+      draw_top = box_top + (box_h - draw_h) * 0.5f;
+    }
+
+    int vx = (int)lroundf(draw_x);
+    int vy = drawable_height - (int)lroundf(draw_top + draw_h);
+    int vw = (int)lroundf(draw_w);
+    int vh = (int)lroundf(draw_h);
+    if (vw <= 0 || vh <= 0) continue;
+
+    float clip_sx = ov->has_clip ? ov->clip_x : ov->snes_x;
+    float clip_sy = ov->has_clip ? ov->clip_y : ov->snes_y;
+    float clip_sw = ov->has_clip ? ov->clip_w : ov->snes_w;
+    float clip_sh = ov->has_clip ? ov->clip_h : ov->snes_h;
+    if (clip_sw <= 0.0f || clip_sh <= 0.0f) continue;
+
+    float cbox_x = (float)vp->x + (clip_sx * (float)vp->width) / (float)ov->frame_w;
+    float cbox_top = (float)(drawable_height - (vp->y + vp->height)) +
+                     (clip_sy * (float)vp->height) / (float)ov->frame_h;
+    float cbox_w = (clip_sw * (float)vp->width) / (float)ov->frame_w;
+    float cbox_h = (clip_sh * (float)vp->height) / (float)ov->frame_h;
+
+    int sx0 = (int)floorf(cbox_x);
+    int sy0 = drawable_height - (int)ceilf(cbox_top + cbox_h);
+    int sw = (int)ceilf(cbox_x + cbox_w) - sx0;
+    int sh = (int)ceilf(cbox_top + cbox_h) - (int)floorf(cbox_top);
+    if (sw <= 0 || sh <= 0) continue;
+    if (sx0 < 0) { sw += sx0; sx0 = 0; }
+    if (sy0 < 0) { sh += sy0; sy0 = 0; }
+    if (sx0 + sw > drawable_width) sw = drawable_width - sx0;
+    if (sy0 + sh > drawable_height) sh = drawable_height - sy0;
+    if (sw <= 0 || sh <= 0) continue;
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, slot->tex);
+    glUseProgram(g_program);
+    glUniform1i(g_exact_nearest_loc, 0);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(sx0, sy0, sw, sh);
+    glViewport(vx, vy, vw, vh);
+    glBindVertexArray(g_VAO);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
   }
-  if (!g_native_ov_tex || g_native_ov_w <= 0 || g_native_ov_h <= 0) return;
-
-  float box_x = (float)vp->x + (ov.snes_x * (float)vp->width) / (float)ov.frame_w;
-  float box_top = (float)(drawable_height - (vp->y + vp->height)) +
-                  (ov.snes_y * (float)vp->height) / (float)ov.frame_h;
-  float box_w = (ov.snes_w * (float)vp->width) / (float)ov.frame_w;
-  float box_h = (ov.snes_h * (float)vp->height) / (float)ov.frame_h;
-
-  float draw_x = box_x, draw_top = box_top, draw_w = box_w, draw_h = box_h;
-  if (ov.preserve_aspect) {
-    float sx = box_w / (float)g_native_ov_w;
-    float sy = box_h / (float)g_native_ov_h;
-    float sc = (sx < sy) ? sx : sy;
-    draw_w = (float)g_native_ov_w * sc;
-    draw_h = (float)g_native_ov_h * sc;
-    draw_x = box_x + (box_w - draw_w) * 0.5f;
-    draw_top = box_top + (box_h - draw_h) * 0.5f;
-  }
-
-  int vx = (int)lroundf(draw_x);
-  int vy = drawable_height - (int)lroundf(draw_top + draw_h);
-  int vw = (int)lroundf(draw_w);
-  int vh = (int)lroundf(draw_h);
-  if (vw <= 0 || vh <= 0) return;
-
-  int sx0 = (int)floorf(box_x);
-  int sy0 = drawable_height - (int)ceilf(box_top + box_h);
-  int sw = (int)ceilf(box_x + box_w) - sx0;
-  int sh = (int)ceilf(box_top + box_h) - (int)floorf(box_top);
-  if (sw <= 0 || sh <= 0) return;
-  if (sx0 < 0) { sw += sx0; sx0 = 0; }
-  if (sy0 < 0) { sh += sy0; sy0 = 0; }
-  if (sx0 + sw > drawable_width) sw = drawable_width - sx0;
-  if (sy0 + sh > drawable_height) sh = drawable_height - sy0;
-  if (sw <= 0 || sh <= 0) return;
-
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, g_native_ov_tex);
-  glUseProgram(g_program);
-  glUniform1i(g_exact_nearest_loc, 0);
-  glEnable(GL_BLEND);
-  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-  glEnable(GL_SCISSOR_TEST);
-  glScissor(sx0, sy0, sw, sh);
-  glViewport(vx, vy, vw, vh);
-  glBindVertexArray(g_VAO);
-  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-  glDisable(GL_SCISSOR_TEST);
-  glDisable(GL_BLEND);
 }
 
 static void OpenGLRenderer_EndDraw(void) {
