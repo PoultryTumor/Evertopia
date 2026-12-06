@@ -275,6 +275,16 @@ void snes_beam_frame_driver_draw_ppu_frame(void) {
   snes_beam_frame_driver_draw_ppu_frame_observed(NULL, NULL);
 }
 
+static void apply_raster_phase(int line, bool post_hdma) {
+  uint8_t hdmaen;
+  if (post_hdma)
+    ppu_rasterApplyLinePostHdma(g_ppu, line);
+  else
+    ppu_rasterApplyLinePreHdma(g_ppu, line);
+  if (ppu_rasterTakeHdmaen(&hdmaen))
+    dma_startDma(g_snes->dma, hdmaen, true);
+}
+
 void snes_beam_frame_driver_draw_ppu_frame_observed(
     SnesBeamRasterObserver *observer, void *context) {
   int line;
@@ -284,23 +294,28 @@ void snes_beam_frame_driver_draw_ppu_frame_observed(
    * the beam must not also step it from inside guest register writes. */
   snes_set_hdma_beam_enabled(g_snes, false);
   ppu_rasterRenderBegin(g_ppu);
+  /* Apply VBlank writes (lines 225..261) and line-0 pre-HDMA writes (h < 1024)
+   * before V=0 HDMA initializes and executes. */
+  apply_raster_phase(0, false);
   dma_initHdma(g_snes->dma);
   /* H-blank on V=0 performs and consumes the first transfer before visible
    * line 1. A preview leaves the address/count behind and repeats that slot. */
   dma_doHdma(g_snes->dma);
   for (line = 1; line <= 224; line++) {
-    uint8_t hdmaen;
-    /* A split is written in H-blank after its line is drawn, so the previous
-     * line's entries take effect on this one. */
-    ppu_rasterApplyLine(g_ppu, line - 1);
-    if (ppu_rasterTakeHdmaen(&hdmaen))
-      dma_startDma(g_snes->dma, hdmaen, true);
+    /* Post-HDMA writes from the previous scanline (h >= 1024) execute after
+     * that line's HDMA and before this line renders. */
+    apply_raster_phase(line - 1, true);
     ppu_runLine(g_ppu, line);
     if (observer)
       observer(g_ppu, (unsigned)line, context);
+    /* Pre-HDMA writes on this scanline (h < 1024) complete before HDMA runs
+     * in this line's H-blank, keeping write-twice PPU latches intact across
+     * scanline boundaries. */
+    apply_raster_phase(line, false);
     /* HDMA runs in the H-blank after this line; it lands on the next. */
     dma_doHdma(g_snes->dma);
   }
+  apply_raster_phase(224, true);
   ppu_rasterRenderEnd(g_ppu);
 }
 

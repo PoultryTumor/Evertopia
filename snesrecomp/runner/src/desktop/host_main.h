@@ -254,6 +254,10 @@ typedef struct SnesDesktopHostGame {
   /* Optional multi-overlay variant (up to max_overlays entries). When NULL,
    * the host falls back to get_native_overlay. */
   int (*get_native_overlays)(SnesNativeOverlay *out, int max_overlays);
+  /* Optional game-side premultiplied ARGB8888 UI overlay compositor used when
+   * hardware Mode 7 bypasses custom draw_frame background pixels. Also signals
+   * the host to retain PPU HD Mode 7 capture even when draw_frame returns 1. */
+  void (*compose_hd_overlay)(uint32_t *overlay, size_t stride_px, int width, int height);
 } SnesDesktopHostGame;
 
 /* The whole program. Returns the process exit code. */

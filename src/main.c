@@ -94,7 +94,7 @@ static const char kSoeDefaultConfigIni[] =
     "NoSpriteLimits = 1\n"
     "\n"
     "Mode7Enabled = 1\n"
-    "Mode7Scale = 8\n"
+    "Mode7Scale = 16\n"
     "Mode7Supersample = 1\n"
     "DisplayAspect = 8:7\n"
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -314,6 +314,7 @@ static const SnesDesktopHostGame kGameHost = {
 #ifdef RECOMP_LAUNCHER
     .configure_launcher       = SoeConfigureLauncher,
 #endif
+    .compose_hd_overlay       = SoeComposeHdOverlay, /* Composite slide-out UI over GPU HD Mode 7 */
 };
 
 #ifndef __ANDROID__

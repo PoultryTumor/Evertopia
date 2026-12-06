@@ -76,6 +76,7 @@ void SoeProcessPendingJukeboxSong(void);
 double SoePresentationHz(double display_refresh);
 int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                  int frame_w, int frame_h, double alpha);
+void SoeComposeHdOverlay(uint32_t *overlay, size_t stride_px, int width, int height);
 int SoeWindowBaseWidth(int frame_w);
 int SoeWindowBaseHeight(void);
 

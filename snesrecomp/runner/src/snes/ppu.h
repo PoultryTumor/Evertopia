@@ -321,6 +321,7 @@ struct Ppu {
   uint8_t wsOamRightHintStrict;
   uint8_t wsOamRightHint[16];
   uint8_t wsOamSuppressMask[16];
+  uint8_t wsOamEdgeRepeatMask[16]; /* Repeat edge (x==0 / x+size==256) sprites into margins */
   /* Coordinates retained from a title's original sprite producer, tied to
    * actual XY uploads. Ordinary XY writes invalidate the corresponding slot.
    * Host policy opts into decoding; guest OAM always remains nine bits. */
@@ -331,6 +332,8 @@ struct Ppu {
    * game-authored sprite keep moving through the widened margin, then parks it
    * again after its X stops changing for a few frames. */
   int16_t wsOamMotionLastLine;
+  int16_t wsCurM7StartLine;
+  int16_t wsLastM7StartLine;
   int16_t wsOamMotionX[128];
   uint32_t wsOamMotionSig[128];
   uint8_t wsOamMotionSeen[16];
@@ -419,6 +422,14 @@ static inline void PpuSetWsOamSuppressMask(Ppu *ppu, const uint8_t mask[16]) {
   if (!ppu) return;
   if (mask) memcpy(ppu->wsOamSuppressMask, mask, 16);
   else memset(ppu->wsOamSuppressMask, 0, 16);
+}
+static inline void PpuSetWsOamEdgeRepeatMask(Ppu *ppu, const uint8_t mask[16]) {
+  if (!ppu) return;
+  if (mask) memcpy(ppu->wsOamEdgeRepeatMask, mask, 16);
+  else memset(ppu->wsOamEdgeRepeatMask, 0, 16);
+}
+static inline int PpuGetLastM7StartLine(const Ppu *ppu) {
+  return ppu ? ppu->wsLastM7StartLine : -1;
 }
 /* Shared by the PPU and title renderers. Existing native objects must publish
  * order=(((slot-first_slot)&127)<<32), transparent pixels UINT64_MAX, and colors=0. x0 is the
@@ -647,6 +658,8 @@ void ppu_rasterRenderEnd(Ppu *ppu);
 int  ppu_rasterTakeHdmaen(uint8_t *out);
 void ppu_rasterRecord(uint16_t reg, uint16_t line, uint8_t val);
 void ppu_rasterApplyLine(Ppu *ppu, int line);
+void ppu_rasterApplyLinePreHdma(Ppu *ppu, int line);
+void ppu_rasterApplyLinePostHdma(Ppu *ppu, int line);
 /* Called by the beam walk when it reaches V=225. */
 void ppu_rasterFieldBoundary(void);
 /* Disarm, for a machine rebuild (session reset). */

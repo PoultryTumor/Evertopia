@@ -200,8 +200,9 @@ enum {
     VIDEO_OPT_LOCK_60FPS = 9,   /* High-Hz Subpixel Scroll, Locked 60 FPS */
     VIDEO_OPT_INTERPOLATE_SPRITES = 10, /* ON (Subpixel), OFF (60 Hz Snap) */
     VIDEO_OPT_ELIMINATE_LAG = 11, /* ON (Fast CPU/DMA), OFF (Original SNES) */
-    VIDEO_OPT_RESET = 12,       /* [ Reset Video Settings to Default ] */
-    VIDEO_OPT_COUNT = 13
+    VIDEO_OPT_HD_MODE7 = 12,    /* On (Native Res GPU Mode 7), Off (Classic 256x224) */
+    VIDEO_OPT_RESET = 13,       /* [ Reset Video Settings to Default ] */
+    VIDEO_OPT_COUNT = 14
 };
 
 /* Tab 2: Audio Options */
@@ -406,10 +407,11 @@ enum {
     DBG_ONE_HIT_KO = 3,     /* Toggle One-Hit KO (999 Attack) */
     DBG_WALK_WALLS = 4,     /* Toggle walk through walls (no-clip) */
     DBG_EXP_2X = 5,         /* Toggle Double EXP (2x) */
-    DBG_KEY_TRADE_ITEMS = 6,/* Open Key & Trade Items picker window to the left of Debug Tools */
-    DBG_DOG_FORM = 7,       /* Cycle dog form (with right arrow) */
-    DBG_JUKEBOX = 8,        /* Open Jukebox window to the left of Debug Tools */
-    DBG_WARP = 9,           /* Warp to target map number */
+    DBG_WINDWALKER = 6,     /* Toggle Windwalker story flag ($7E:22E5 bit 3) + Ring icon */
+    DBG_KEY_TRADE_ITEMS = 7,/* Open Key & Trade Items picker window to the left of Debug Tools */
+    DBG_DOG_FORM = 8,       /* Cycle dog form (with right arrow) */
+    DBG_JUKEBOX = 9,        /* Open Jukebox window to the left of Debug Tools */
+    DBG_WARP = 10,          /* Warp to target map number */
     DBG_TOTAL_COUNT
 };
 
@@ -438,6 +440,7 @@ static bool s_pillarbox_enabled = true; /* Slideout toggle: Pillarboxes on/off *
 static bool s_lock_60fps = false;       /* Slideout toggle: false = High-Hz Subpixel Scroll (Auto Display Hz) */
 static bool s_interpolate_sprites = false; /* Slideout toggle: Subpixel sprite interpolation */
 static bool s_enhanced_ring_menu = true;  /* Slideout toggle: Enhanced Ring Menu (smooth OAM + texel cache) */
+static bool s_hd_mode7_enabled = true;    /* Slideout toggle: Native-res GPU HD Mode 7 (On by default) */
 static bool s_original_mode = false;      /* Original Mode: 4:3 pillarbox all maps, classic ring menu & checkerboard windows */
 static bool s_menu_full_font = false;     /* Slideout Menu Font: false = Compact 6px ($C4:0C82), true = Full Size 8px ($C4:0000) */
 static bool s_draw_full_font = false;     /* Active font context during slideout menu rendering & hit-testing */
@@ -527,12 +530,196 @@ static void SoeRingHookFinalSettle(CpuState *cpu, uint32_t pc24)
     }
 }
 
+static uint16_t ReadLe16(const uint8_t *p);
+static void WriteLe16(uint8_t *p, uint16_t v);
+
+/*
+ * Keep runner g_config.mode7.enabled synced with user toggle and Original Mode:
+ * Original Mode always forces 1995 256x224 Mode 7 while preserving s_hd_mode7_enabled.
+ */
+static void SoeSyncEffectiveMode7(void)
+{
+    g_config.mode7.enabled = (!s_original_mode && s_hd_mode7_enabled);
+}
+
+/*
+ * Premultiplied ARGB8888 UI overlay staging buffer mirrored by slideout/debug UI
+ * primitives whenever hardware GPU Mode 7 is active on the current frame.
+ */
+static uint32_t *s_hd_ui_overlay = NULL;
+static int s_hd_ui_overlay_cap = 0;
+static uint32_t *s_hd_ui_main_dst = NULL;
+static int s_hd_ui_stride = 0;
+static int s_hd_ui_w = 0;
+static int s_hd_ui_h = 0;
+
+static inline uint32_t HdPremulOver(uint32_t dst_premul, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    if (a == 255u) {
+        return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+    }
+    if (a == 0u) return dst_premul;
+    uint32_t dr = (dst_premul >> 16) & 255u;
+    uint32_t dg = (dst_premul >> 8) & 255u;
+    uint32_t db = dst_premul & 255u;
+    uint32_t da = (dst_premul >> 24) & 255u;
+    uint32_t inv_a = 255u - (uint32_t)a;
+    uint32_t out_r = (dr * inv_a + (uint32_t)r * (uint32_t)a + 127u) / 255u;
+    uint32_t out_g = (dg * inv_a + (uint32_t)g * (uint32_t)a + 127u) / 255u;
+    uint32_t out_b = (db * inv_a + (uint32_t)b * (uint32_t)a + 127u) / 255u;
+    uint32_t out_a = (uint32_t)a + (da * inv_a + 127u) / 255u;
+    if (out_r > 255u) out_r = 255u;
+    if (out_g > 255u) out_g = 255u;
+    if (out_b > 255u) out_b = 255u;
+    if (out_a > 255u) out_a = 255u;
+    return (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
+}
+
+static inline void SoeHdUiMirrorPixelOver(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+{
+    if (!s_hd_ui_overlay || x < 0 || x >= s_hd_ui_w || y < 0 || y >= s_hd_ui_h) return;
+    uint32_t *p = &s_hd_ui_overlay[y * s_hd_ui_w + x];
+    *p = HdPremulOver(*p, r, g, b, a);
+}
+
+static inline void SoeHdUiMirrorPixelOpaque(int x, int y, uint32_t col)
+{
+    if (!s_hd_ui_overlay || x < 0 || x >= s_hd_ui_w || y < 0 || y >= s_hd_ui_h) return;
+    s_hd_ui_overlay[y * s_hd_ui_w + x] = col | 0xFF000000u;
+}
+
+static inline void SoeHdUiAddSpecularPixel(int x, int y, int add_r, int add_g, int add_b)
+{
+    if (!s_hd_ui_overlay || x < 0 || x >= s_hd_ui_w || y < 0 || y >= s_hd_ui_h) return;
+    uint32_t *p = &s_hd_ui_overlay[y * s_hd_ui_w + x];
+    uint32_t orig = *p;
+    int a = (int)((orig >> 24) & 0xFFu);
+    int r = (int)((orig >> 16) & 0xFFu) + add_r;
+    int g = (int)((orig >> 8) & 0xFFu) + add_g;
+    int b = (int)(orig & 0xFFu) + add_b;
+    int max_add = (add_r > add_g ? (add_r > add_b ? add_r : add_b) : (add_g > add_b ? add_g : add_b));
+    a += max_add;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    if (a > 255) a = 255;
+    *p = ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
+void SoeComposeHdOverlay(uint32_t *overlay, size_t stride_px, int width, int height)
+{
+    if (!overlay || !s_hd_ui_overlay || width <= 0 || height <= 0) return;
+    if (s_hd_ui_w != width || s_hd_ui_h != height) return;
+    for (int y = 0; y < height; y++) {
+        uint32_t *dst_row = overlay + (size_t)y * stride_px;
+        const uint32_t *src_row = s_hd_ui_overlay + (size_t)y * (size_t)width;
+        for (int x = 0; x < width; x++) {
+            uint32_t s = src_row[x];
+            uint32_t sa = s >> 24;
+            if (!sa) continue;
+            if (sa == 255u || dst_row[x] == 0u) {
+                dst_row[x] = s;
+            } else {
+                /* Composite premultiplied src over premultiplied dst */
+                uint32_t inv_sa = 255u - sa;
+                uint32_t d = dst_row[x];
+                uint32_t da = d >> 24;
+                uint32_t sr = (s >> 16) & 255u, sg = (s >> 8) & 255u, sb = s & 255u;
+                uint32_t dr = (d >> 16) & 255u, dg = (d >> 8) & 255u, db = d & 255u;
+                uint32_t rr = sr + (dr * inv_sa + 127u) / 255u;
+                uint32_t rg = sg + (dg * inv_sa + 127u) / 255u;
+                uint32_t rb = sb + (db * inv_sa + 127u) / 255u;
+                uint32_t ra = sa + (da * inv_sa + 127u) / 255u;
+                if (rr > 255u) rr = 255u;
+                if (rg > 255u) rg = 255u;
+                if (rb > 255u) rb = 255u;
+                if (ra > 255u) ra = 255u;
+                dst_row[x] = (ra << 24) | (rr << 16) | (rg << 8) | rb;
+            }
+        }
+    }
+}
+
+/*
+ * Debug Windwalker Unlock + Ring Menu Integration:
+ * Vanilla Secret of Evermore tracks Windwalker story unlock in WRAM $7E:22E5
+ * bit 3 (0x08, SIGIL flag 0x046B) checked by Fire Pits, while keeping the
+ * unused Mode 7 Flight entry ($0010 / $8E:8184 / icon $4B:556A / handler
+ * $8E:9842) out of the normal X/Y Command Ring. When $7E:22E5 & 0x08 is set,
+ * these hooks inject Windwalker ($0010) into Boy/Dog main rings ($0810/$0834)
+ * right after $8E:9A86 returns and launch Mode 7 flight when selected.
+ */
+static bool s_windwalker_ring_flight_pending = false;
+
+static void SoeEnsureWindwalkerRingLabelPatched(void)
+{
+    if (!g_snes || !g_snes->cart || !g_snes->cart->rom || g_snes->cart->romSize < 0x046700u) return;
+    static const char kWindwalkerLabel[] = "Windwalker";
+    uint8_t *dst = &g_snes->cart->rom[0x0466B8u];
+    if (memcmp(dst, kWindwalkerLabel, sizeof(kWindwalkerLabel)) != 0) {
+        memset(dst, 0, 21u); /* Replace "Debug: Mode 7 Flight" (20 chars + NUL) cleanly */
+        memcpy(dst, kWindwalkerLabel, sizeof(kWindwalkerLabel));
+    }
+}
+
+static void SoeAppendRingEntryUnique(uint16_t ring_base, uint16_t entry_id)
+{
+    uint16_t count = ReadLe16(&g_ram[ring_base]);
+    if (count >= 14u) return;
+    for (uint16_t i = 0; i < count; i++) {
+        if (ReadLe16(&g_ram[ring_base + 4u + i * 2u]) == entry_id) return;
+    }
+    WriteLe16(&g_ram[ring_base + 4u + count * 2u], entry_id);
+    WriteLe16(&g_ram[ring_base], (uint16_t)(count + 1u));
+}
+
+static void SoeRingWindwalkerBuildHook(CpuState *cpu, uint32_t pc24)
+{
+    (void)cpu;
+    (void)pc24;
+    if ((g_ram[0x22E5u] & 0x08u) == 0u) return;
+    SoeEnsureWindwalkerRingLabelPatched();
+    SoeAppendRingEntryUnique(0x0810u, 0x0010u); /* Boy command ring */
+    SoeAppendRingEntryUnique(0x0834u, 0x0010u); /* Dog command ring */
+}
+
+static void SoeRingWindwalkerSelectHook(CpuState *cpu, uint32_t pc24)
+{
+    if (!cpu || (g_ram[0x22E5u] & 0x08u) == 0u) return;
+    uint16_t ring_ptr = ReadLe16(&g_ram[(uint32_t)(cpu->D + 0x95u) & 0x1FFFFu]);
+    if (ring_ptr != 0x0810u && ring_ptr != 0x0834u) return;
+    uint16_t count = ReadLe16(&g_ram[ring_ptr]);
+    uint16_t sel_idx = ReadLe16(&g_ram[ring_ptr + 2u]);
+    if (sel_idx >= count) return;
+    uint16_t sel_id = ReadLe16(&g_ram[ring_ptr + 4u + sel_idx * 2u]);
+    if (sel_id == 0x0010u) {
+        s_windwalker_ring_flight_pending = true;
+        interp_bridge_pre_opcode_redirect(0x8E9842u);
+        (void)pc24;
+    }
+}
+
+static void SoeRingWindwalkerFlightHook(CpuState *cpu, uint32_t pc24)
+{
+    (void)cpu;
+    (void)pc24;
+    if (!s_windwalker_ring_flight_pending) return;
+    s_windwalker_ring_flight_pending = false;
+    WriteLe16(&g_ram[0x0E70u], 0x0001u); /* Windwalker world map mode */
+    if (ReadLe16(&g_ram[0x237Du]) >= 5u) {
+        WriteLe16(&g_ram[0x237Du], 0x0000u); /* Default to Spot 0 if no Fire Pit visited yet */
+    }
+}
+
 static void SoeInstallEnhancedRingMenuHooks(void)
 {
     interp_bridge_add_pre_opcode_hook(0x8EB0DCu, SoeRingHookStart);
     interp_bridge_add_pre_opcode_hook(0x8EB10Cu, SoeRingHookLoopTop);
     interp_bridge_add_pre_opcode_hook(0x8EB128u, SoeRingHookLoopEnd);
     interp_bridge_add_pre_opcode_hook(0x8EB178u, SoeRingHookFinalSettle);
+    interp_bridge_add_pre_opcode_hook(0x8EA0D0u, SoeRingWindwalkerBuildHook);
+    interp_bridge_add_pre_opcode_hook(0x8EA43Eu, SoeRingWindwalkerSelectHook);
+    interp_bridge_add_pre_opcode_hook(0x8E9884u, SoeRingWindwalkerFlightHook);
 }
 static bool s_eliminate_lag_frames = true; /* Slideout toggle: Fast CPU/DMA to eliminate SNES lag frames */
 static double s_active_pres_hz = 60.098811862;
@@ -567,10 +754,14 @@ typedef enum {
     RESET_CONFIRM_BLOOM,
     RESET_CONFIRM_INPUT,
     RESET_CONFIRM_EXIT_LAUNCHER,
-    RESET_CONFIRM_EXIT_DESKTOP
+    RESET_CONFIRM_EXIT_DESKTOP,
+    RESET_CONFIRM_SAVE_STATE_1,
+    RESET_CONFIRM_SAVE_STATE_2,
+    RESET_CONFIRM_SAVE_STATE_3
 } SoeResetConfirmKind;
 static SoeResetConfirmKind s_reset_confirm = RESET_CONFIRM_NONE;
 static int s_reset_confirm_choice = 1; /* 0 = Yes, 1 = No */
+static int s_hover_load_save_slot = -1; /* Hovered [ Save ] button on Load State cards (0..2, or -1) */
 static int s_tab_selected_row[TAB_COUNT] = {0}; /* Per-tab selected row */
 static int s_dbg_selected_row = 0;
 static bool s_event_filter_installed = false;
@@ -1441,6 +1632,7 @@ static void DrawSemiTransparentRectClipped(uint32_t *dst, int stride, int clip_y
     if (x_start >= x_end || y_start >= y_end) return;
 
     const uint32_t inv_a = 255 - a;
+    bool mirror_hd = (s_hd_ui_main_dst && dst == s_hd_ui_main_dst);
     for (int y = y_start; y < y_end; y++) {
         uint32_t *row = &dst[y * stride];
         for (int x = x_start; x < x_end; x++) {
@@ -1454,6 +1646,9 @@ static void DrawSemiTransparentRectClipped(uint32_t *dst, int stride, int clip_y
             uint32_t out_b = ((uint32_t)b * a + bg_b * inv_a) / 255;
 
             row[x] = (0xFFu << 24) | (out_r << 16) | (out_g << 8) | out_b;
+            if (mirror_hd) {
+                SoeHdUiMirrorPixelOver(x, y, r, g, b, a);
+            }
         }
     }
 }
@@ -1588,6 +1783,7 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
         const int sh_yoff = use_main ? 0 : 1;
         const int space_adv = use_main ? 4 : 3;
         const uint32_t shadow_col = 0xFF040C24u;
+        bool mirror_hd = (s_hd_ui_main_dst && dst == s_hd_ui_main_dst);
         int cur_x = x0;
 
         for (; *s; s++) {
@@ -1615,7 +1811,10 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
                 for (int x = 0; x < w_ch; x++) {
                     if ((bits & (0x8000u >> x)) == 0) continue;
                     int px = cur_x + x + 1;
-                    if (px >= 0 && px < stride) sh_row[px] = shadow_col;
+                    if (px >= 0 && px < stride) {
+                        sh_row[px] = shadow_col;
+                        if (mirror_hd) SoeHdUiMirrorPixelOpaque(px, py, shadow_col);
+                    }
                 }
             }
 
@@ -1630,7 +1829,10 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
                 for (int x = 0; x < w_ch; x++) {
                     if ((bits & (0x8000u >> x)) == 0) continue;
                     int px = cur_x + x;
-                    if (px >= 0 && px < stride) fg_row[px] = col;
+                    if (px >= 0 && px < stride) {
+                        fg_row[px] = col;
+                        if (mirror_hd) SoeHdUiMirrorPixelOpaque(px, py, col);
+                    }
                 }
             }
 
@@ -1640,6 +1842,7 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
     }
 
     /* Fallback 5x7 bitmap font if ROM is not yet mapped */
+    bool mirror_hd = (s_hd_ui_main_dst && dst == s_hd_ui_main_dst);
     int cur_x = x0;
     for (; *s; s++) {
         char c = *s;
@@ -1656,7 +1859,10 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
             for (int x = 0; x < 5; x++) {
                 if ((row & (16u >> x)) == 0) continue;
                 int px = cur_x + x;
-                if (px >= 0 && px < stride) dst_row[px] = col;
+                if (px >= 0 && px < stride) {
+                    dst_row[px] = col;
+                    if (mirror_hd) SoeHdUiMirrorPixelOpaque(px, py, col);
+                }
             }
         }
         cur_x += 6;
@@ -2895,6 +3101,7 @@ static void SoeSaveVideoConfig(void)
     fprintf(f, "  \"original_mode\": %d,\n", s_original_mode ? 1 : 0);
     fprintf(f, "  \"menu_full_font\": %d,\n", s_menu_full_font ? 1 : 0);
     fprintf(f, "  \"eliminate_lag_frames\": %d,\n", s_eliminate_lag_frames ? 1 : 0);
+    fprintf(f, "  \"hd_mode7\": %d,\n", s_hd_mode7_enabled ? 1 : 0);
 #ifdef __ANDROID__
     fprintf(f, "  \"touch_overlay\": %d,\n", s_android_touch_overlay ? 1 : 0);
     fprintf(f, "  \"touch_opacity\": %d,\n", s_android_touch_opacity);
@@ -2912,6 +3119,7 @@ static void SoeLoadVideoConfig(void)
     s_lock_60fps = false;
     s_interpolate_sprites = false;
     s_enhanced_ring_menu = true;
+    s_hd_mode7_enabled = true;
     s_original_mode = false;
     s_menu_full_font = false;
     s_eliminate_lag_frames = true;
@@ -2964,6 +3172,8 @@ static void SoeLoadVideoConfig(void)
             s_menu_full_font = (val != 0);
         } else if (strcmp(q1 + 1, "eliminate_lag_frames") == 0) {
             s_eliminate_lag_frames = (val != 0);
+        } else if (strcmp(q1 + 1, "hd_mode7") == 0) {
+            s_hd_mode7_enabled = (val != 0);
 #ifdef __ANDROID__
         } else if (strcmp(q1 + 1, "touch_overlay") == 0) {
             s_android_touch_overlay = (val != 0);
@@ -2985,6 +3195,7 @@ static void SoeLoadVideoConfig(void)
     SoeAndroidTouchSetOpacity(s_android_touch_opacity);
 #endif
     snes_beam_frame_driver_set_fast_cpu(s_eliminate_lag_frames);
+    SoeSyncEffectiveMode7();
     g_config.disable_frame_delay = false;
 
     /* Keep launcher/config.ini Widescreen flag authoritative if toggled externally */
@@ -3017,6 +3228,7 @@ static void SoeSetOriginalMode(bool enable, bool save_config)
         }
         s_original_mode = false;
     }
+    SoeSyncEffectiveMode7();
     if (save_config) {
         SoeSaveVideoConfig();
     }
@@ -3934,6 +4146,7 @@ static void RenderSlideMenuFrostedGlassHD(uint32_t *pixels, int stride,
     float rim_r = (float)pal->rim_top_r;
     float rim_g = (float)pal->rim_top_g;
     float rim_b = (float)pal->rim_top_b;
+    bool mirror_hd = (s_hd_ui_main_dst && pixels == s_hd_ui_main_dst);
 
     /* Composite high-def frosted glass directly from float blur buffer:
      * translucent tint (0.73 top -> 0.77 bottom) with smooth S-curve
@@ -3987,7 +4200,9 @@ static void RenderSlideMenuFrostedGlassHD(uint32_t *pixels, int stride,
             if (r > 255) r = 255; else if (r < 0) r = 0;
             if (g > 255) g = 255; else if (g < 0) g = 0;
             if (b > 255) b = 255; else if (b < 0) b = 0;
-            row[x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            uint32_t glass_col = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            row[x] = glass_col;
+            if (mirror_hd) SoeHdUiMirrorPixelOpaque(x, y, glass_col);
         }
 
         /* Soft 6px feathered drop shadow cast onto the game world right of the drawer */
@@ -4001,6 +4216,7 @@ static void RenderSlideMenuFrostedGlassHD(uint32_t *pixels, int stride,
             int sg = (((int)((p >> 8) & 0xFF)) * inv) >> 8;
             int sb = (((int)(p & 0xFF)) * inv) >> 8;
             row[sx] = 0xFF000000u | ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | (uint32_t)sb;
+            if (mirror_hd) SoeHdUiMirrorPixelOver(sx, y, 0, 0, 0, (uint8_t)kShadowAlpha[s]);
         }
     }
 }
@@ -4023,15 +4239,17 @@ static inline void DrawSparkleGlint(uint32_t *pixels, int stride, int frame_w, i
     if (intensity <= 0 || !pal) return;
     static const int dx[5] = { 0, -1, 1, 0, 0 };
     static const int dy[5] = { 0,  0, 0,-1, 1 };
+    bool mirror_hd = (s_hd_ui_main_dst && pixels == s_hd_ui_main_dst);
     for (int k = 0; k < 5; k++) {
         int px = cx + dx[k];
         int py = cy + dy[k];
         if (px >= 0 && px < frame_w && py >= 0 && py < frame_h) {
             int mul = (k == 0) ? intensity : (intensity / 2);
-            AddSpecularPixel(&pixels[py * stride + px],
-                             (mul * pal->sparkle_r) / 10,
-                             (mul * pal->sparkle_g) / 10,
-                             (mul * pal->sparkle_b) / 10);
+            int ar = (mul * pal->sparkle_r) / 10;
+            int ag = (mul * pal->sparkle_g) / 10;
+            int ab = (mul * pal->sparkle_b) / 10;
+            AddSpecularPixel(&pixels[py * stride + px], ar, ag, ab);
+            if (mirror_hd) SoeHdUiAddSpecularPixel(px, py, ar, ag, ab);
         }
     }
 }
@@ -4142,6 +4360,9 @@ static void DrawGlassGradientBox(uint32_t *pixels, int stride, int frame_w, int 
     BlurRegionGaussian(pixels, stride, frame_w, frame_h, gx0, gy0, gx1, gy1);
     BlurRegionGaussian(pixels, stride, frame_w, frame_h, gx0, gy0, gx1, gy1);
 
+    bool mirror_hd = (s_hd_ui_main_dst && pixels == s_hd_ui_main_dst);
+    uint8_t clamped_a = (uint8_t)(alpha < 0 ? 0 : (alpha > 255 ? 255 : alpha));
+
     for (int ny = gy0; ny < gy1 && ny < frame_h; ny++) {
         if (ny < 0) continue;
         uint32_t *dst_row = pixels + ny * stride;
@@ -4170,12 +4391,22 @@ static void DrawGlassGradientBox(uint32_t *pixels, int stride, int frame_w, int 
             }
 
             uint32_t px_out = BlendRgbPixel(dst_row[fx], cr, cg, cb, alpha);
+            int sp_r = 0, sp_g = 0, sp_b = 0;
             if (ny == rim_y0 && fx >= rim_x0 && fx < rim_x1) {
-                AddSpecularPixel(&px_out, pal->rim_top_r, pal->rim_top_g, pal->rim_top_b);
+                sp_r = pal->rim_top_r; sp_g = pal->rim_top_g; sp_b = pal->rim_top_b;
+                AddSpecularPixel(&px_out, sp_r, sp_g, sp_b);
             } else if (fx == rim_x0 && ny > rim_y0 && ny < rim_y1) {
-                AddSpecularPixel(&px_out, pal->rim_side_r, pal->rim_side_g, pal->rim_side_b);
+                sp_r = pal->rim_side_r; sp_g = pal->rim_side_g; sp_b = pal->rim_side_b;
+                AddSpecularPixel(&px_out, sp_r, sp_g, sp_b);
             }
             dst_row[fx] = px_out;
+            if (mirror_hd) {
+                SoeHdUiMirrorPixelOver(fx, ny, (uint8_t)ClampByte(cr), (uint8_t)ClampByte(cg),
+                                       (uint8_t)ClampByte(cb), clamped_a);
+                if (sp_r || sp_g || sp_b) {
+                    SoeHdUiAddSpecularPixel(fx, ny, sp_r, sp_g, sp_b);
+                }
+            }
         }
     }
 
@@ -4213,6 +4444,8 @@ static void DrawClassicPatternRect(uint32_t *pixels, int stride, int frame_w, in
         tile = &g_snes->cart->rom[0x040000u + pat_off];
     }
     bool is_clear = (pat_off == 0x1924u);
+    bool mirror_hd = (s_hd_ui_main_dst && pixels == s_hd_ui_main_dst);
+    uint8_t bg_a = (uint8_t)(is_clear ? 170 : 148);
 
     for (int ny = y0; ny < y1 && ny < frame_h; ny++) {
         if (ny < 0) continue;
@@ -4227,8 +4460,10 @@ static void DrawClassicPatternRect(uint32_t *pixels, int stride, int frame_w, in
             int col_idx = ((b0 >> bit) & 1) | (((b1 >> bit) & 1) << 1);
             if (col_idx != 0) {
                 dst_row[fx] = BlendRgbPixel(dst_row[fx], 20, 28, 56, 224);
+                if (mirror_hd) SoeHdUiMirrorPixelOver(fx, ny, 20, 28, 56, 224);
             } else {
-                dst_row[fx] = BlendRgbPixel(dst_row[fx], 10, 14, 28, is_clear ? 170 : 148);
+                dst_row[fx] = BlendRgbPixel(dst_row[fx], 10, 14, 28, bg_a);
+                if (mirror_hd) SoeHdUiMirrorPixelOver(fx, ny, 10, 14, 28, bg_a);
             }
         }
     }
@@ -4337,6 +4572,7 @@ static void DrawRomDialogFrameForIndex(uint32_t *pixels, int stride, int frame_w
                 }
             }
 
+            bool mirror_hd = (s_hd_ui_main_dst && pixels == s_hd_ui_main_dst);
             const uint8_t *tptr = &rom[0x040000u + tile_base + (uint32_t)tile_idx * 16u];
             int dx0 = x + c * 8;
             int dy0 = y + r * 8;
@@ -4354,6 +4590,7 @@ static void DrawRomDialogFrameForIndex(uint32_t *pixels, int stride, int frame_w
                     int dx = dx0 + px;
                     if (dx >= 0 && dx < frame_w) {
                         dst_row[dx] = pal_rgb[col_idx];
+                        if (mirror_hd) SoeHdUiMirrorPixelOpaque(dx, dy, pal_rgb[col_idx]);
                     }
                 }
             }
@@ -4414,10 +4651,10 @@ static void GetDebugWindowRect(int frame_w, int *out_x, int *out_y, int *out_w, 
 static void GetDebugToolsRowLayout(int dbg_y, int *out_top_div_y, int *out_start_y,
                                    int *out_row_h, int *out_bot_div_y, int *out_foot_y)
 {
-    if (out_top_div_y) *out_top_div_y = dbg_y + 18;
-    if (out_start_y)   *out_start_y   = dbg_y + 22;
-    if (out_row_h)     *out_row_h     = 12;
-    if (out_bot_div_y) *out_bot_div_y = dbg_y + 141;
+    if (out_top_div_y) *out_top_div_y = dbg_y + 17;
+    if (out_start_y)   *out_start_y   = dbg_y + 21;
+    if (out_row_h)     *out_row_h     = 11;
+    if (out_bot_div_y) *out_bot_div_y = dbg_y + 142;
     if (out_foot_y)    *out_foot_y    = dbg_y + 147;
 }
 
@@ -8586,13 +8823,26 @@ static void GetGameLoadCardPreviewRect(int card_x, int card_y, int card_w, int c
                                        int *out_x, int *out_y, int *out_w, int *out_h)
 {
     int pad = 2;
-    int footer_h = s_menu_full_font ? 13 : 12;
+    int footer_h = s_menu_full_font ? 27 : 24;
     int prev_h = card_h - pad - footer_h;
     if (prev_h < 20) prev_h = 20;
     if (out_x) *out_x = card_x + pad;
     if (out_y) *out_y = card_y + pad;
     if (out_w) *out_w = card_w - 2 * pad;
     if (out_h) *out_h = prev_h;
+}
+
+static void GetGameLoadCardSaveBtnRect(int card_x, int card_y, int card_w, int card_h,
+                                       int *out_x, int *out_y, int *out_w, int *out_h)
+{
+    int bh = s_menu_full_font ? 12 : 11;
+    int bx = card_x + 4;
+    int bw = card_w - 8;
+    int by = card_y + card_h - bh - 2;
+    if (out_x) *out_x = bx;
+    if (out_y) *out_y = by;
+    if (out_w) *out_w = bw;
+    if (out_h) *out_h = bh;
 }
 
 static void GetVideoTabScrollbarMetrics(int drawer_x, int drawer_w, SoeScrollbarMetrics *out)
@@ -9008,6 +9258,8 @@ int SoeLoadStateSlot(int slot)
     memset(s_dialog_oam_effective_mask, 0, sizeof(s_dialog_oam_effective_mask));
     if (g_snes && g_snes->ppu) {
         PpuSetWsOamSuppressMask(g_snes->ppu, NULL);
+        PpuSetWsOamEdgeRepeatMask(g_snes->ppu, NULL);
+        PpuSetExtraObjects(g_snes->ppu, NULL, 0);
     }
     memcpy(s_oam_prev, extra.oam_prev, sizeof(s_oam_prev));
     memcpy(s_oam_curr, extra.oam_curr, sizeof(s_oam_curr));
@@ -9019,6 +9271,8 @@ int SoeLoadStateSlot(int slot)
     }
 
     snesrecomp_desktop_request_clock_reset();
+    s_reset_confirm = RESET_CONFIRM_NONE;
+    s_hover_load_save_slot = -1;
     s_menu_open = false;
     s_anim_x = -GetMenuWidth();
     s_menu_paused = false;
@@ -9043,9 +9297,11 @@ static void SoeResetVideoToDefault(bool show_toast)
     s_lock_60fps = false;
     s_interpolate_sprites = false;
     s_enhanced_ring_menu = true;
+    s_hd_mode7_enabled = true;
     s_original_mode = false;
     s_menu_full_font = false;
     s_eliminate_lag_frames = true;
+    SoeSyncEffectiveMode7();
 #ifdef __ANDROID__
     s_android_touch_overlay = true;
     s_android_touch_opacity = 20;
@@ -9146,6 +9402,118 @@ static void SoeSaveAllConfigsAndExit(void)
     SDL_PushEvent(&ev);
 }
 
+static void OpenSaveSlotConfirm(int slot)
+{
+    if (slot < 0 || slot >= 3) return;
+    s_reset_confirm = (SoeResetConfirmKind)(RESET_CONFIRM_SAVE_STATE_1 + slot);
+    s_reset_confirm_choice = 1; /* Default to No so accidental A/Enter is safe */
+}
+
+static void ExecuteConfirmDialogAction(SoeResetConfirmKind kind)
+{
+    switch (kind) {
+    case RESET_CONFIRM_ALL:
+        SoeResetAllToDefault();
+        break;
+    case RESET_CONFIRM_VIDEO:
+        SoeResetVideoToDefault(true);
+        break;
+    case RESET_CONFIRM_CRT:
+        SoeApplyDefaultCrtSettings();
+        SoeSaveCrtConfig();
+        SoeSetMenuToast(">> CRT settings restored to default! <<");
+        break;
+    case RESET_CONFIRM_BLOOM:
+        SoeApplyDefaultBloomSettings();
+        SoeSaveBloomConfig();
+        SoeSetMenuToast(">> Bloom settings restored to default! <<");
+        break;
+    case RESET_CONFIRM_INPUT:
+        SoeResetInputHotkeysToDefault();
+        SoeSaveInputConfig();
+        SoeSetMenuToast(">> Hotkeys restored to default! <<");
+        break;
+    case RESET_CONFIRM_EXIT_LAUNCHER:
+        SoeSaveAllConfigsAndExitToLauncher();
+        break;
+    case RESET_CONFIRM_EXIT_DESKTOP:
+        SoeSaveAllConfigsAndExit();
+        break;
+    case RESET_CONFIRM_SAVE_STATE_1:
+    case RESET_CONFIRM_SAVE_STATE_2:
+    case RESET_CONFIRM_SAVE_STATE_3:
+        SoeSaveStateSlot((int)(kind - RESET_CONFIRM_SAVE_STATE_1));
+        break;
+    default:
+        break;
+    }
+}
+
+static void GetConfirmDialogLayout(SoeResetConfirmKind kind, int drawer_x, int drawer_w,
+                                   const char **out_title, const char **out_msg,
+                                   int *out_dlg_x, int *out_dlg_y,
+                                   int *out_dlg_w, int *out_dlg_h,
+                                   int *out_yes_x, int *out_no_x,
+                                   int *out_btn_y, int *out_btn_w, int *out_btn_h)
+{
+    static char s_save_confirm_msg[48];
+    const char *title = "ARE YOU SURE?";
+    const char *msg = "Reset settings to default?";
+
+    if (kind == RESET_CONFIRM_ALL) msg = "Reset ALL settings to default?";
+    else if (kind == RESET_CONFIRM_VIDEO) msg = "Reset Video settings to default?";
+    else if (kind == RESET_CONFIRM_CRT) msg = "Reset CRT settings to default?";
+    else if (kind == RESET_CONFIRM_BLOOM) msg = "Reset Bloom settings to default?";
+    else if (kind == RESET_CONFIRM_INPUT) msg = "Reset Input hotkeys to default?";
+    else if (kind == RESET_CONFIRM_EXIT_LAUNCHER) msg = "Exit to Launcher?";
+#ifdef __ANDROID__
+    else if (kind == RESET_CONFIRM_EXIT_DESKTOP) msg = "Exit to Android Launcher?";
+#else
+    else if (kind == RESET_CONFIRM_EXIT_DESKTOP) msg = "Exit to Desktop?";
+#endif
+    else if (kind >= RESET_CONFIRM_SAVE_STATE_1 && kind <= RESET_CONFIRM_SAVE_STATE_3) {
+        int slot = (int)(kind - RESET_CONFIRM_SAVE_STATE_1);
+        title = "SAVE STATE?";
+        snprintf(s_save_confirm_msg, sizeof(s_save_confirm_msg),
+                 SoeStateSlotExists(slot) ? "Overwrite Save Slot %d?" : "Save state to Slot %d?",
+                 slot + 1);
+        msg = s_save_confirm_msg;
+    }
+
+    int content_x = drawer_x + 10;
+    int content_w = drawer_w - 20;
+    int start_y = 36, row_h = 16;
+    GetTabRowLayout(s_active_tab, &start_y, &row_h);
+
+    bool prev_ff = s_draw_full_font;
+    s_draw_full_font = s_menu_full_font;
+    int msg_w = MeasureSmallText(msg);
+    s_draw_full_font = prev_ff;
+
+    int dlg_w = (msg_w + 24 > 188) ? (msg_w + 24) : 188;
+    if (dlg_w > content_w - 8) dlg_w = content_w - 8;
+    int dlg_h = s_menu_full_font ? 60 : 54;
+    int dlg_x = content_x + (content_w - dlg_w) / 2;
+    int dlg_y = start_y + 42;
+    int btn_w = 54;
+    int btn_h = s_menu_full_font ? 15 : 14;
+    int yes_x = dlg_x + 30;
+    int no_x = dlg_x + dlg_w - 30 - btn_w;
+    int btn_y = dlg_y + (s_menu_full_font ? 37 : 33);
+
+    if (out_title) *out_title = title;
+    if (out_msg) *out_msg = msg;
+    if (out_dlg_x) *out_dlg_x = dlg_x;
+    if (out_dlg_y) *out_dlg_y = dlg_y;
+    if (out_dlg_w) *out_dlg_w = dlg_w;
+    if (out_dlg_h) *out_dlg_h = dlg_h;
+    if (out_yes_x) *out_yes_x = yes_x;
+    if (out_no_x) *out_no_x = no_x;
+    if (out_btn_y) *out_btn_y = btn_y;
+    if (out_btn_w) *out_btn_w = btn_w;
+    if (out_btn_h) *out_btn_h = btn_h;
+}
+
 static bool MenuAndDebugKeysOverlap(void)
 {
     if (s_menu_key_mode == SOE_KEY_MODE_NONE || s_debug_key_mode == SOE_KEY_MODE_NONE) {
@@ -9238,7 +9606,7 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
         case GAME_OPT_SAVE_STATE_1:
         case GAME_OPT_SAVE_STATE_2:
         case GAME_OPT_SAVE_STATE_3:
-            SoeSaveStateSlot(option_index - GAME_OPT_SAVE_STATE_1);
+            OpenSaveSlotConfirm(option_index - GAME_OPT_SAVE_STATE_1);
             break;
         case GAME_OPT_LOAD_STATE_1:
         case GAME_OPT_LOAD_STATE_2:
@@ -9402,6 +9770,14 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             s_eliminate_lag_frames = !s_eliminate_lag_frames;
             snes_beam_frame_driver_set_fast_cpu(s_eliminate_lag_frames);
             SoeSaveVideoConfig();
+            break;
+        case VIDEO_OPT_HD_MODE7:
+            s_hd_mode7_enabled = !s_hd_mode7_enabled;
+            SoeSyncEffectiveMode7();
+            SoeSaveVideoConfig();
+            if (s_original_mode) {
+                SoeSetMenuToast(">> Original Mode keeps classic Mode 7 active <<");
+            }
             break;
         case VIDEO_OPT_RESET:
             s_reset_confirm = RESET_CONFIRM_VIDEO;
@@ -9682,6 +10058,19 @@ static void AdjustDebugOption(int option_index, int direction)
                  s_exp_2x_active ? "On" : "Off");
         s_debug_toast_timer = 90;
         break;
+    case DBG_WINDWALKER: {
+        bool unlocked = (g_ram[0x22E5u] & 0x08u) != 0u;
+        if (unlocked) {
+            g_ram[0x22E5u] &= (uint8_t)~0x08u;
+        } else {
+            g_ram[0x22E5u] |= 0x08u;
+            SoeEnsureWindwalkerRingLabelPatched();
+        }
+        snprintf(s_debug_toast, sizeof(s_debug_toast), "Windwalker: %s",
+                 !unlocked ? "Unlocked" : "Locked");
+        s_debug_toast_timer = 90;
+        break;
+    }
     case DBG_DOG_FORM:
         DebugCycleDogForm(direction);
         break;
@@ -9734,6 +10123,9 @@ static void TriggerDebugAction(int option_index)
     case DBG_EXP_2X:
         AdjustDebugOption(DBG_EXP_2X, 1);
         break;
+    case DBG_WINDWALKER:
+        AdjustDebugOption(DBG_WINDWALKER, 1);
+        break;
     case DBG_DOG_FORM:
         DebugCycleDogForm(1);
         break;
@@ -9750,6 +10142,55 @@ static void TriggerDebugAction(int option_index)
 }
 
 
+
+typedef enum {
+    GAME_CARD_HIT_NONE = 0,
+    GAME_CARD_HIT_LOAD,
+    GAME_CARD_HIT_SAVE_BTN,
+    GAME_CARD_HIT_GUARD
+} SoeGameCardHitKind;
+
+static SoeGameCardHitKind HitTestGameLoadCard(int fx, int fy, int drawer_w, int *out_slot)
+{
+    const int view_top = s_menu_full_font ? 47 : 46;
+    const int view_bot = 183;
+    if (fy < view_top || fy > view_bot) return GAME_CARD_HIT_NONE;
+
+    for (int s = 0; s < 3; s++) {
+        int cx, cy, cw, ch;
+        GetGameLoadCardRect(s, 0, drawer_w, s_game_scroll_y, &cx, &cy, &cw, &ch);
+        if (fx >= cx && fx < cx + cw && fy >= cy && fy < cy + ch) {
+            if (out_slot) *out_slot = s;
+            int bx, by, bw, bh;
+            GetGameLoadCardSaveBtnRect(cx, cy, cw, ch, &bx, &by, &bw, &bh);
+            if (fx >= bx - 1 && fx < bx + bw + 1 && fy >= by && fy < cy + ch) {
+                return GAME_CARD_HIT_SAVE_BTN;
+            }
+            if (fy >= by - 1) {
+                return GAME_CARD_HIT_GUARD;
+            }
+            return GAME_CARD_HIT_LOAD;
+        }
+    }
+    return GAME_CARD_HIT_NONE;
+}
+
+static int HitTestGameLoadCardSaveBtnHover(int fx, int fy, int drawer_w)
+{
+    const int view_top = s_menu_full_font ? 47 : 46;
+    const int view_bot = 183;
+    if (fy < view_top || fy > view_bot) return -1;
+
+    for (int s = 0; s < 3; s++) {
+        int cx, cy, cw, ch, bx, by, bw, bh;
+        GetGameLoadCardRect(s, 0, drawer_w, s_game_scroll_y, &cx, &cy, &cw, &ch);
+        GetGameLoadCardSaveBtnRect(cx, cy, cw, ch, &bx, &by, &bw, &bh);
+        if (fx >= bx && fx < bx + bw && fy >= by && fy < by + bh) {
+            return s;
+        }
+    }
+    return -1;
+}
 
 static int HitTestGameTabRow(int fx, int fy, int drawer_w)
 {
@@ -9776,12 +10217,9 @@ static int HitTestGameTabRow(int fx, int fy, int drawer_w)
     int loop_end = GAME_OPT_EXIT_TO_LAUNCHER;
 #endif
 
-    for (int s = 0; s < 3; s++) {
-        int cx, cy, cw, ch;
-        GetGameLoadCardRect(s, 0, drawer_w, s_game_scroll_y, &cx, &cy, &cw, &ch);
-        if (fx >= cx && fx < cx + cw && fy >= cy && fy < cy + ch) {
-            return GAME_OPT_LOAD_STATE_1 + s;
-        }
+    int card_slot = -1;
+    if (HitTestGameLoadCard(fx, fy, drawer_w, &card_slot) != GAME_CARD_HIT_NONE) {
+        return GAME_OPT_LOAD_STATE_1 + card_slot;
     }
 
     for (int r = 0; r < loop_end; r++) {
@@ -9805,6 +10243,7 @@ static bool s_pending_act_event = false;
 static bool s_pending_cancel_event = false;
 static bool s_pending_fast_prev = false;
 static bool s_pending_fast_next = false;
+static bool s_pending_save_slot_event = false;
 
 static bool s_prev_toggle = false;
 static bool s_prev_up = false;
@@ -9876,6 +10315,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
         if (s_hotkey_capture != HOTKEY_CAPTURE_NONE) {
             if (sym == SDLK_ESCAPE) {
                 s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+                s_key_wait_release = true;
                 SoeSetMenuToast("Bind cancelled");
                 SoePlayUiSfx(2);
                 return false;
@@ -9934,19 +10374,23 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
         if (sym == SDLK_ESCAPE) {
             if (s_give_all_confirm_open) {
                 s_give_all_confirm_open = false;
+                s_key_wait_release = true;
                 return false;
             }
             if (s_map_picker_open) {
                 s_map_picker_open = false;
+                s_key_wait_release = true;
                 return false;
             }
             if (s_reset_confirm != RESET_CONFIRM_NONE) {
                 s_reset_confirm = RESET_CONFIRM_NONE;
+                s_key_wait_release = true;
                 SoePlayUiSfx(2);
                 return false;
             }
             if (s_debug_overlay && s_warp_win_open) {
                 s_warp_win_open = false;
+                s_key_wait_release = true;
                 SoePlayUiSfx(2);
                 return false;
             }
@@ -9957,6 +10401,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     s_key_trade_open = false;
                     s_warp_win_open = false;
                     s_give_all_confirm_open = false;
+                    s_key_wait_release = true;
                     SoePlayUiSfx(2);
                 }
                 return false;
@@ -9973,10 +10418,12 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
         if (is_menu_key) {
             if (s_give_all_confirm_open) {
                 s_give_all_confirm_open = false;
+                s_key_wait_release = true;
                 return false;
             }
             if (s_map_picker_open) {
                 s_map_picker_open = false;
+                s_key_wait_release = true;
                 return false;
             }
             if (!event->key.repeat && !s_key_wait_release) {
@@ -9992,6 +10439,8 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 SoePlayUiSfx(s_debug_overlay ? 1 : 2);
                 if (s_debug_overlay) {
                     s_menu_open = false;
+                    s_reset_confirm = RESET_CONFIRM_NONE;
+                    s_hover_load_save_slot = -1;
                     s_map_picker_open = false;
                     SyncDogFormFromRam();
                 } else {
@@ -10057,6 +10506,11 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 case SDLK_x:
                     if (s_debug_overlay && s_jukebox_open) {
                         s_pending_act_event = true;
+                    } else if (s_menu_open && s_reset_confirm == RESET_CONFIRM_NONE &&
+                               s_active_tab == TAB_GAME_OPTIONS &&
+                               s_tab_selected_row[TAB_GAME_OPTIONS] >= GAME_OPT_LOAD_STATE_1 &&
+                               s_tab_selected_row[TAB_GAME_OPTIONS] <= GAME_OPT_LOAD_STATE_3) {
+                        s_pending_save_slot_event = true;
                     }
                     break;
                 case SDLK_c:
@@ -10337,56 +10791,17 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
             if (s_menu_open) {
                 int drawer_w = (int)GetMenuWidth();
                 if (s_reset_confirm != RESET_CONFIRM_NONE) {
-                    int content_x = 8;
-                    int content_w = drawer_w - 16;
-                    int start_y = 36, row_h = 16;
-                    GetTabRowLayout(s_active_tab, &start_y, &row_h);
-                    int dlg_w = 188;
-                    int dlg_h = 54;
-                    int dlg_x = content_x + (content_w - dlg_w) / 2;
-                    int dlg_y = start_y + 42;
-                    int btn_w = 54;
-                    int btn_h = 14;
-                    int yes_x = dlg_x + 30;
-                    int no_x = dlg_x + dlg_w - 30 - btn_w;
-                    int btn_y = dlg_y + 33;
+                    int dlg_x, dlg_y, dlg_w, dlg_h, yes_x, no_x, btn_y, btn_w, btn_h;
+                    GetConfirmDialogLayout(s_reset_confirm, (int)s_anim_x, drawer_w,
+                                           NULL, NULL, &dlg_x, &dlg_y, &dlg_w, &dlg_h,
+                                           &yes_x, &no_x, &btn_y, &btn_w, &btn_h);
                     if (fx >= yes_x - 6 && fx <= yes_x + btn_w + 6 &&
                         fy >= btn_y - 6 && fy <= btn_y + btn_h + 6) {
                         SoeResetConfirmKind kind = s_reset_confirm;
                         s_reset_confirm_choice = 0;
                         s_reset_confirm = RESET_CONFIRM_NONE;
                         SoePlayUiSfx(1);
-                        switch (kind) {
-                            case RESET_CONFIRM_ALL:
-                                SoeResetAllToDefault();
-                                break;
-                            case RESET_CONFIRM_VIDEO:
-                                SoeResetVideoToDefault(true);
-                                break;
-                            case RESET_CONFIRM_CRT:
-                                SoeApplyDefaultCrtSettings();
-                                SoeSaveCrtConfig();
-                                SoeSetMenuToast(">> CRT settings restored to default! <<");
-                                break;
-                            case RESET_CONFIRM_BLOOM:
-                                SoeApplyDefaultBloomSettings();
-                                SoeSaveBloomConfig();
-                                SoeSetMenuToast(">> Bloom settings restored to default! <<");
-                                break;
-                            case RESET_CONFIRM_INPUT:
-                                SoeResetInputHotkeysToDefault();
-                                SoeSaveInputConfig();
-                                SoeSetMenuToast(">> Hotkeys restored to default! <<");
-                                break;
-                            case RESET_CONFIRM_EXIT_LAUNCHER:
-                                SoeSaveAllConfigsAndExitToLauncher();
-                                break;
-                            case RESET_CONFIRM_EXIT_DESKTOP:
-                                SoeSaveAllConfigsAndExit();
-                                break;
-                            default:
-                                break;
-                        }
+                        ExecuteConfirmDialogAction(kind);
                     } else if ((fx >= no_x - 6 && fx <= no_x + btn_w + 6 &&
                                 fy >= btn_y - 6 && fy <= btn_y + btn_h + 6) ||
                                fx < dlg_x || fx > dlg_x + dlg_w ||
@@ -10415,6 +10830,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                                 if ((SoeMenuTab)tab_clicked != s_active_tab) {
                                     s_active_tab = (SoeMenuTab)tab_clicked;
                                     s_sb_dragging = false;
+                                    s_hover_load_save_slot = -1;
                                     SoePlayUiSfx(0);
                                 }
                                 return false;
@@ -10458,6 +10874,22 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                         }
                     }
 
+                    if (s_active_tab == TAB_GAME_OPTIONS) {
+                        int card_slot = -1;
+                        SoeGameCardHitKind card_hit = HitTestGameLoadCard(fx, fy, drawer_w, &card_slot);
+                        if (card_hit == GAME_CARD_HIT_SAVE_BTN && card_slot >= 0 && card_slot < 3) {
+                            s_tab_selected_row[TAB_GAME_OPTIONS] = GAME_OPT_LOAD_STATE_1 + card_slot;
+                            s_hover_load_save_slot = -1;
+                            SoePlayUiSfx(1);
+                            OpenSaveSlotConfirm(card_slot);
+                            return false;
+                        }
+                        if (card_hit == GAME_CARD_HIT_GUARD && card_slot >= 0 && card_slot < 3) {
+                            s_tab_selected_row[TAB_GAME_OPTIONS] = GAME_OPT_LOAD_STATE_1 + card_slot;
+                            return false;
+                        }
+                    }
+
                     /* Check if an option row was clicked */
                     int start_y = 36;
                     int row_h = 16;
@@ -10493,6 +10925,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 } else {
                     s_menu_open = false;
                     s_sb_dragging = false;
+                    s_hover_load_save_slot = -1;
                     SoePlayUiSfx(2);
                     return false;
                 }
@@ -10527,6 +10960,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     s_game_scroll_y += delta * GetGameTabRowHeight();
                     if (s_game_scroll_y < 0) s_game_scroll_y = 0;
                     if (s_game_scroll_y > sb.max_scroll) s_game_scroll_y = sb.max_scroll;
+                    s_hover_load_save_slot = -1;
                 }
             } else {
                 GetVideoTabScrollbarMetrics(0, drawer_w, &sb);
@@ -10561,7 +10995,9 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     return false;
                 }
             }
-            if (fx <= drawer_w) {
+            if (s_reset_confirm != RESET_CONFIRM_NONE) {
+                s_hover_load_save_slot = -1;
+            } else if (fx <= drawer_w) {
                 /* Do not hover-select rows while pointer is over the scrollbar */
                 if (s_active_tab == TAB_GAME_OPTIONS || s_active_tab == TAB_VIDEO_OPTIONS) {
                     SoeScrollbarMetrics sb;
@@ -10571,9 +11007,13 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                         GetVideoTabScrollbarMetrics(0, drawer_w, &sb);
                     }
                     if (sb.max_scroll > 0 && fx >= sb.x - 1) {
+                        s_hover_load_save_slot = -1;
                         return true;
                     }
                 }
+                s_hover_load_save_slot = (s_active_tab == TAB_GAME_OPTIONS)
+                    ? HitTestGameLoadCardSaveBtnHover(fx, fy, drawer_w)
+                    : -1;
                 int start_y = 36, row_h = 16;
                 GetTabRowLayout(s_active_tab, &start_y, &row_h);
                 int count = GetTabOptionCount(s_active_tab);
@@ -10594,6 +11034,8 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     s_tab_selected_row[s_active_tab] = hover_row;
                     SoePlayUiSfx(0);
                 }
+            } else {
+                s_hover_load_save_slot = -1;
             }
         }
     }
@@ -10648,6 +11090,7 @@ static void PollMenuKeyboardDirect(void)
     bool pad_cancel = false;
     bool pad_keep_song = false;
     bool pad_bind = false;
+    bool pad_save_slot = false;
     bool pad_fast_prev = false;
     bool pad_fast_next = false;
 
@@ -10682,12 +11125,14 @@ static void PollMenuKeyboardDirect(void)
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_LEFT))  pad_lf = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) pad_rt = true;
 
-            /* Controller A (South) triggers Action; B (East) dismisses Menu/Debug; Y/X toggles Keep Song in Jukebox; Y (North) starts Bind in Input tab */
+            /* Controller A (South) triggers Action; B (East) dismisses Menu/Debug; Y/X toggles Keep Song in Jukebox; Y (North) starts Bind in Input tab; X (West) opens Save confirm on Load cards */
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_SOUTH)) pad_act = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_EAST))  pad_cancel = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_NORTH)) pad_bind = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_NORTH) ||
                 SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_WEST))  pad_keep_song = true;
+            if ((s_pad_wait_release_mask & SOE_PAD_BIT_X) == 0u &&
+                SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_WEST))  pad_save_slot = true;
 
             /* Tab switch / fast-step pair: LB/RB (or LT/RT when LB/RB is bound as a hotkey) */
             if (pager_mode == SOE_PAGER_LB_RB) {
@@ -10742,6 +11187,7 @@ static void PollMenuKeyboardDirect(void)
         if (tpad & (1u << 8))  pad_act = true;       /* SNES_PAD_A */
         if (tpad & (1u << 0))  pad_cancel = true;    /* SNES_PAD_B */
         if (tpad & ((1u << 1) | (1u << 9))) pad_keep_song = true; /* Y / X */
+        if (tpad & (1u << 9))  pad_save_slot = true; /* SNES_PAD_X */
         if (tpad & (1u << 10)) pad_fast_prev = true; /* SNES_PAD_L */
         if (tpad & (1u << 11)) pad_fast_next = true; /* SNES_PAD_R */
     }
@@ -10749,6 +11195,7 @@ static void PollMenuKeyboardDirect(void)
 
     static bool s_prev_pad_cancel = false;
     static bool s_prev_pad_bind = false;
+    static bool s_prev_pad_save_slot = false;
 
     /* Handle interactive hotkey capture modal before any toggles or navigation */
     if (s_hotkey_capture != HOTKEY_CAPTURE_NONE) {
@@ -10817,14 +11264,17 @@ static void PollMenuKeyboardDirect(void)
         s_pending_fast_prev = false;
         s_pending_fast_next = false;
         s_pending_bind_event = false;
+        s_pending_save_slot_event = false;
         s_prev_toggle = true;
         s_prev_pad_debug = true;
         s_prev_pad_cancel = pad_cancel;
         s_prev_pad_bind = pad_bind;
+        s_prev_pad_save_slot = pad_save_slot;
         s_prev_act = pad_act;
         return;
     }
 
+    bool was_menu_open = s_menu_open;
     bool menu_toggle_down = (!s_key_wait_release && key_toggle) || pad_menu_toggle || s_pending_toggle_event;
     s_pending_toggle_event = false;
 
@@ -10839,6 +11289,9 @@ static void PollMenuKeyboardDirect(void)
             s_warp_win_open = false;
             s_give_all_confirm_open = false;
             s_map_picker_open = false;
+        } else {
+            s_reset_confirm = RESET_CONFIRM_NONE;
+            s_hover_load_save_slot = -1;
         }
     }
     s_prev_toggle = menu_toggle_down;
@@ -10858,6 +11311,8 @@ static void PollMenuKeyboardDirect(void)
             } else if (GetLoadedMapId() == 9) {
                 s_debug_overlay = true;
                 s_menu_open = false;
+                s_reset_confirm = RESET_CONFIRM_NONE;
+                s_hover_load_save_slot = -1;
                 s_map_picker_open = false;
                 SyncDogFormFromRam();
                 s_rt_hold_triggered = true;
@@ -10869,6 +11324,8 @@ static void PollMenuKeyboardDirect(void)
             if (SDL_GetTicks() - s_rt_hold_start_ms >= 2000u) {
                 s_debug_overlay = true;
                 s_menu_open = false;
+                s_reset_confirm = RESET_CONFIRM_NONE;
+                s_hover_load_save_slot = -1;
                 s_map_picker_open = false;
                 SyncDogFormFromRam();
                 s_rt_hold_triggered = true;
@@ -10893,6 +11350,7 @@ static void PollMenuKeyboardDirect(void)
         s_pending_fast_prev = false;
         s_pending_fast_next = false;
         s_pending_bind_event = false;
+        s_pending_save_slot_event = false;
         s_prev_up = false;
         s_prev_down = false;
         s_prev_left = false;
@@ -10902,9 +11360,15 @@ static void PollMenuKeyboardDirect(void)
         s_prev_act = false;
         s_prev_pad_cancel = pad_cancel;
         s_prev_pad_bind = pad_bind;
+        s_prev_pad_save_slot = pad_save_slot;
         s_prev_fast_prev = false;
         s_prev_fast_next = false;
         return;
+    }
+
+    if (!was_menu_open && s_menu_open) {
+        s_prev_pad_save_slot = pad_save_slot;
+        s_pending_save_slot_event = false;
     }
 
     bool ctrl_held = (SDL_GetModState() & KMOD_CTRL) != 0;
@@ -10945,6 +11409,7 @@ static void PollMenuKeyboardDirect(void)
                            ((SDL_SCANCODE_RIGHTBRACKET < num_keys && ks[SDL_SCANCODE_RIGHTBRACKET]) ||
                             (SDL_SCANCODE_PAGEDOWN < num_keys && ks[SDL_SCANCODE_PAGEDOWN])));
     bool bind_down = pad_bind || s_pending_bind_event;
+    bool save_slot_down = pad_save_slot || s_pending_save_slot_event;
 
     s_pending_up_event = false;
     s_pending_down_event = false;
@@ -10955,6 +11420,7 @@ static void PollMenuKeyboardDirect(void)
     s_pending_fast_prev = false;
     s_pending_fast_next = false;
     s_pending_bind_event = false;
+    s_pending_save_slot_event = false;
 
     if (s_menu_open) {
         /* Route controller & keyboard navigation to the Tabbed Slide-Out Menu */
@@ -10970,57 +11436,38 @@ static void PollMenuKeyboardDirect(void)
                 s_reset_confirm_choice ^= 1;
                 SoePlayUiSfx(0);
             } else if (act_down && !s_prev_act) {
-                SoePlayUiSfx(1);
-                if (s_reset_confirm_choice == 0) {
-                    switch (s_reset_confirm) {
-                        case RESET_CONFIRM_ALL:
-                            SoeResetAllToDefault();
-                            break;
-                        case RESET_CONFIRM_VIDEO:
-                            SoeResetVideoToDefault(true);
-                            break;
-                        case RESET_CONFIRM_CRT:
-                            SoeApplyDefaultCrtSettings();
-                            SoeSaveCrtConfig();
-                            SoeSetMenuToast(">> CRT settings restored to default! <<");
-                            break;
-                        case RESET_CONFIRM_BLOOM:
-                            SoeApplyDefaultBloomSettings();
-                            SoeSaveBloomConfig();
-                            SoeSetMenuToast(">> Bloom settings restored to default! <<");
-                            break;
-                        case RESET_CONFIRM_INPUT:
-                            SoeResetInputHotkeysToDefault();
-                            SoeSaveInputConfig();
-                            SoeSetMenuToast(">> Hotkeys restored to default! <<");
-                            break;
-                        case RESET_CONFIRM_EXIT_LAUNCHER:
-                            SoeSaveAllConfigsAndExitToLauncher();
-                            break;
-                        case RESET_CONFIRM_EXIT_DESKTOP:
-                            SoeSaveAllConfigsAndExit();
-                            break;
-                        default:
-                            break;
-                    }
-                }
+                SoeResetConfirmKind kind = s_reset_confirm;
                 s_reset_confirm = RESET_CONFIRM_NONE;
+                if (s_reset_confirm_choice == 0) {
+                    SoePlayUiSfx(1);
+                    ExecuteConfirmDialogAction(kind);
+                } else {
+                    SoePlayUiSfx(2);
+                }
             }
         } else if (cancel_down && !s_prev_pad_cancel) {
             /* B (East) / Z / Backspace closes the Settings slide-out menu */
             s_menu_open = false;
+            s_hover_load_save_slot = -1;
             SoePlayUiSfx(2);
         } else if (bind_down && !s_prev_pad_bind &&
                    s_active_tab == TAB_INPUT_OPTIONS && IsInputHotkeyRow(cur_row)) {
             SoePlayUiSfx(1);
             BeginHotkeyCapture(cur_row);
+        } else if (save_slot_down && !s_prev_pad_save_slot &&
+                   s_active_tab == TAB_GAME_OPTIONS &&
+                   cur_row >= GAME_OPT_LOAD_STATE_1 && cur_row <= GAME_OPT_LOAD_STATE_3) {
+            SoePlayUiSfx(1);
+            OpenSaveSlotConfirm(cur_row - GAME_OPT_LOAD_STATE_1);
         } else if (fast_prev_down && !s_prev_fast_prev) {
             /* Pager / [: Previous Tab */
             s_active_tab = (SoeMenuTab)(((int)s_active_tab - 1 + TAB_COUNT) % TAB_COUNT);
+            s_hover_load_save_slot = -1;
             SoePlayUiSfx(0);
         } else if (fast_next_down && !s_prev_fast_next) {
             /* Pager / ]: Next Tab */
             s_active_tab = (SoeMenuTab)(((int)s_active_tab + 1) % TAB_COUNT);
+            s_hover_load_save_slot = -1;
             SoePlayUiSfx(0);
         } else if (up_down && !s_prev_up) {
             /* Joystick / D-Pad Up: Move selection cursor up */
@@ -11171,6 +11618,7 @@ static void PollMenuKeyboardDirect(void)
     s_prev_act = act_down;
     s_prev_pad_cancel = cancel_down;
     s_prev_pad_bind = bind_down;
+    s_prev_pad_save_slot = save_slot_down;
     s_prev_fast_prev = fast_prev_down;
     s_prev_fast_next = fast_next_down;
 }
@@ -12660,6 +13108,190 @@ void SoeCapturePostSimState(void)
     }
 }
 
+/* ============================================================================
+ * Mode 7 Widescreen Horizon Extension (Map 53 "High in the Sky")
+ * ============================================================================ */
+
+#define SOE_M7_MAX_EXTRA_OBJS 192
+#define SOE_M7_MAX_BANDS      4
+#define SOE_M7_CAP_HEIGHT     112
+
+static PpuExtraObject s_m7_extra_objs[SOE_M7_MAX_EXTRA_OBJS];
+static uint16_t       s_m7_edge_px[SOE_M7_MAX_BANDS * 2][16 * 16];
+static uint16_t       s_m7_cap_px[16 * SOE_M7_CAP_HEIGHT];
+
+static void SoeDecodeOam16x16Pixels(const Ppu *ppu, int slot, uint16_t out_px[256],
+                                    uint8_t *out_prio, bool *out_math)
+{
+    uint16_t w1 = ppu->oam[slot * 2 + 1];
+    int tile_num = w1 & 0xFF;
+    int obj_adr = (w1 & 0x100) ? PPU_objTileAdr2(ppu) : PPU_objTileAdr1(ppu);
+    int pal = (w1 >> 9) & 7;
+    int pal_base = 128 + pal * 16;
+    bool hflip = (w1 & 0x4000) != 0;
+    bool vflip = (w1 & 0x8000) != 0;
+
+    if (out_prio) *out_prio = (uint8_t)((w1 >> 12) & 3);
+    if (out_math) *out_math = (pal >= 4);
+
+    for (int py = 0; py < 16; py++) {
+        int row = vflip ? (15 - py) : py;
+        for (int px = 0; px < 16; px++) {
+            int col = hflip ? (15 - px) : px;
+            int used_tile = ((((tile_num) >> 4) + (row >> 3)) << 4) |
+                            (((tile_num & 0xF) + (col >> 3)) & 0xF);
+            const uint16_t *addr = &ppu->vram[(obj_adr + used_tile * 16 + (row & 7)) & 0x7FFF];
+            int shift = 7 - (col & 7);
+            int cidx = ((addr[0] >> shift) & 1) |
+                       (((addr[0] >> (8 + shift)) & 1) << 1) |
+                       (((addr[8] >> shift) & 1) << 2) |
+                       (((addr[8] >> (8 + shift)) & 1) << 3);
+            out_px[py * 16 + px] = (cidx == 0)
+                ? 0u
+                : (uint16_t)((ppu->cgram[pal_base + cidx] & 0x7FFFu) | 0x8000u);
+        }
+    }
+}
+
+static size_t SoeBuildMode7HorizonExtras(const Ppu *ppu, int extra, const PpuExtraObject **out_objs)
+{
+    if (!ppu || extra <= 0) {
+        *out_objs = NULL;
+        return 0;
+    }
+
+    int cols = (extra + 15) / 16;
+    if (cols <= 0) {
+        *out_objs = NULL;
+        return 0;
+    }
+
+    int last_m7_split = PpuGetLastM7StartLine(ppu);
+    int y_split = (last_m7_split > 16 && last_m7_split < 200) ? last_m7_split : -1;
+
+    size_t obj_cnt = 0;
+    int band_idx = 0;
+    bool top_band_sky_known = false;
+    uint16_t top_sky_px = 0;
+
+    for (int base = 0; base <= 112 && band_idx < SOE_M7_MAX_BANDS; ) {
+        int ys[16];
+        int min_y = 255, max_y = 0;
+        bool match = true;
+        for (int k = 0; k < 16; k++) {
+            int slot = base + k;
+            uint16_t w0 = ppu->oam[slot * 2];
+            int oy = (w0 >> 8) & 0xFF;
+            int x_bit9 = (ppu->highOam[slot >> 2] >> ((slot & 3) * 2)) & 1;
+            int ox = (w0 & 0xFF) | (x_bit9 ? 0x100 : 0);
+            int big = (ppu->highOam[slot >> 2] >> ((slot & 3) * 2 + 1)) & 1;
+            if (oy >= 224 || !big || ox != k * 16) {
+                match = false;
+                break;
+            }
+            if (k > 0 && abs(oy - ys[k - 1]) > 8) {
+                match = false;
+                break;
+            }
+            ys[k] = oy;
+            if (oy < min_y) min_y = oy;
+            if (oy > max_y) max_y = oy;
+        }
+        if (!match) {
+            base++;
+            continue;
+        }
+        if (band_idx == 0 && y_split < 0 && max_y - min_y >= 6) {
+            y_split = min_y + 32;
+        }
+
+        /* Orthogonal quadratic fit over k=0..15 with t = 2*k - 15 (S0=16, S1=1360, S2=91392). */
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+        for (int k = 0; k < 16; k++) {
+            double t = (double)(2 * k - 15);
+            double y = (double)ys[k];
+            s0 += y;
+            s1 += t * y;
+            s2 += (t * t - 85.0) * y;
+        }
+        double c0 = s0 / 16.0;
+        double c1 = s1 / 1360.0;
+        double c2 = s2 / 91392.0;
+
+        double f0 = c0 + c1 * (-15.0) + c2 * (225.0 - 85.0);
+        double f15 = c0 + c1 * (15.0) + c2 * (225.0 - 85.0);
+        double res_l = (double)ys[0] - f0;
+        double res_r = (double)ys[15] - f15;
+
+        uint8_t prio_l = 3, prio_r = 3;
+        bool math_l = false, math_r = false;
+        uint16_t *px_l = s_m7_edge_px[band_idx * 2];
+        uint16_t *px_r = s_m7_edge_px[band_idx * 2 + 1];
+        SoeDecodeOam16x16Pixels(ppu, base, px_l, &prio_l, &math_l);
+        SoeDecodeOam16x16Pixels(ppu, base + 15, px_r, &prio_r, &math_r);
+
+        if (band_idx == 0 && !math_l && (px_l[0] & 0x8000u)) {
+            bool all_opaque = true;
+            for (int i = 0; i < 256; i++) {
+                if (!(px_l[i] & 0x8000u)) {
+                    all_opaque = false;
+                    break;
+                }
+            }
+            if (all_opaque) {
+                top_sky_px = px_l[0];
+                top_band_sky_known = true;
+                for (int i = 0; i < 16 * SOE_M7_CAP_HEIGHT; i++)
+                    s_m7_cap_px[i] = top_sky_px;
+            }
+        }
+
+        for (int side = 0; side < 2; side++) {
+            for (int m = 1; m <= cols; m++) {
+                if (obj_cnt >= SOE_M7_MAX_EXTRA_OBJS) break;
+                int k = (side == 0) ? (-m) : (15 + m);
+                double t = (double)(2 * k - 15);
+                double res = (side == 0) ? res_l : res_r;
+                int ey = (int)llround(c0 + c1 * t + c2 * (t * t - 85.0) + res);
+                int ex = (side == 0) ? (-m * 16) : (256 + (m - 1) * 16);
+
+                if (band_idx == 0 && top_band_sky_known && y_split > 0 && ey > y_split - 2) {
+                    int cap_top = y_split - 2;
+                    int cap_h = ey - cap_top;
+                    if (cap_h > SOE_M7_CAP_HEIGHT) cap_h = SOE_M7_CAP_HEIGHT;
+                    if (cap_h > 0 && obj_cnt + 1 < SOE_M7_MAX_EXTRA_OBJS) {
+                        s_m7_extra_objs[obj_cnt++] = (PpuExtraObject){
+                            .x = ex, .y = cap_top,
+                            .width = 16, .height = (uint16_t)cap_h, .stride = 16,
+                            .priority = prio_l, .math = 0,
+                            .oamSlot = (uint8_t)(base + (side == 0 ? 0 : 15)),
+                            .order = 2,
+                            .pixels = s_m7_cap_px
+                        };
+                    }
+                }
+
+                if (ey + 16 <= 0 || ey >= 224) continue;
+                s_m7_extra_objs[obj_cnt++] = (PpuExtraObject){
+                    .x = ex, .y = ey,
+                    .width = 16, .height = 16, .stride = 16,
+                    .priority = (side == 0) ? prio_l : prio_r,
+                    .math = (side == 0) ? (math_l ? 1u : 0u) : (math_r ? 1u : 0u),
+                    .oamSlot = (uint8_t)(base + (side == 0 ? 0 : 15)),
+                    .order = 1,
+                    .pixels = (side == 0) ? px_l : px_r
+                };
+            }
+        }
+
+        band_idx++;
+        base += 16;
+    }
+
+    *out_objs = obj_cnt ? s_m7_extra_objs : NULL;
+    return obj_cnt;
+}
+
 void SoeBeginSimFrame(unsigned number)
 {
     s_frame_counter = number;
@@ -13110,6 +13742,8 @@ void SoeBeginSimFrame(unsigned number)
         PpuSetWsHudOamBand(ppu, 0, 0, 0);
         PpuSetWsHudOamShiftRange(ppu, 0, 0);
         PpuSetWsHudOamShiftRange2(ppu, 0, 0);
+        PpuSetWsOamEdgeRepeatMask(ppu, NULL);
+        PpuSetExtraObjects(ppu, NULL, 0);
         return;
     }
 
@@ -13126,7 +13760,33 @@ void SoeBeginSimFrame(unsigned number)
     bool map_pillarboxed = s_original_mode || (s_map_pillarbox[current_map & 0xFF] == 0);
 
     bool is_mode1_16x16 = ((ppu->bgmode & 0x07) == 1) && ((ppu->bgmode & 0x30) == 0x30);
+    bool is_mode7 = ((ppu->bgmode & 0x07) == 7);
     bool has_window_mask = (ppu->screenWindowed[0] != 0) || (ppu->screenWindowed[1] != 0);
+
+    if (is_mode7 && !s_original_mode && !(s_pillarbox_enabled && map_pillarboxed) &&
+        !has_window_mask && number >= 60) {
+        const PpuExtraObject *extra_objs = NULL;
+        size_t extra_cnt = SoeBuildMode7HorizonExtras(ppu, extra, &extra_objs);
+        s_cur_left_space = extra;
+        s_cur_right_space = extra;
+        SoePatchWidescreenSprites(extra, extra);
+        PpuSetExtraSpace(ppu, (uint16_t)extra);
+        PpuSetWidescreenViewAnchor(ppu, false);
+        SoePatchWidescreenTargeting(0, 0);
+        PpuSetWidescreenWindowExpansion(ppu, 0, 0);
+        PpuSetWidescreenHudAlwaysVisible(ppu, false);
+        PpuSetWidescreenBg3Widen(ppu, 0);
+        PpuSetWidescreenLayerElasticBand(ppu, 2 /* BG3 layer */, 0, 0, NULL, 0);
+        PpuSetWsHudOamBand(ppu, 0, 0, 0);
+        PpuSetWsHudOamShiftRange(ppu, 0, 0);
+        PpuSetWsHudOamShiftRange2(ppu, 0, 0);
+        PpuSetWsOamEdgeRepeatMask(ppu, NULL);
+        PpuSetExtraObjects(ppu, extra_objs, extra_cnt);
+        return;
+    }
+
+    PpuSetWsOamEdgeRepeatMask(ppu, NULL);
+    PpuSetExtraObjects(ppu, NULL, 0);
 
     if (s_original_mode || (s_pillarbox_enabled && map_pillarboxed) || !is_mode1_16x16 || has_window_mask || number < 60) {
         if (!s_original_mode && number >= 60 && IsMode4MenuMosaicActive(ppu)) {
@@ -13797,7 +14457,7 @@ static void DrawGameLoadStateCards(uint32_t *pixels, int stride, int frame_w, in
         }
 
         /* Card caption bar: Slot label on left + Ready/Empty status on right */
-        int cap_y = img_y + img_h + 2;
+        int cap_y = img_y + img_h + 1;
         if (cap_y >= clip_y0 && cap_y + cap_h <= view_bot) {
             char left_buf[16];
             snprintf(left_buf, sizeof(left_buf), "%sSlot %d", is_sel ? "> " : "", slot + 1);
@@ -13805,14 +14465,49 @@ static void DrawGameLoadStateCards(uint32_t *pixels, int stride, int frame_w, in
             if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 10) {
                 right_str = has_state ? "Ready" : "Empty";
             }
-            if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 8) {
+            if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 10) {
                 snprintf(left_buf, sizeof(left_buf), "Slot %d", slot + 1);
+            }
+            if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 10) {
+                snprintf(left_buf, sizeof(left_buf), "%sS%d", is_sel ? "> " : "", slot + 1);
+            }
+            if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 10) {
+                snprintf(left_buf, sizeof(left_buf), "S%d", slot + 1);
             }
             uint32_t left_col = is_sel ? 0xFFFFFFFFu : (has_state ? tc->sel_text_col : tc->muted_col);
             uint32_t right_col = has_state ? (is_sel ? 0xFFFFFFFFu : 0xFF90FFB8u) : tc->muted_col;
             DrawSmallText(pixels, stride, frame_h, card_x + 4, cap_y, left_buf, left_col);
             int rw = MeasureSmallText(right_str);
             DrawSmallText(pixels, stride, frame_h, card_x + card_w - rw - 4, cap_y, right_str, right_col);
+        }
+
+        /* Clickable [ Save ] button inside the card footer (opens Yes/No confirmation dialog) */
+        int btn_x, btn_y, btn_w, btn_h;
+        GetGameLoadCardSaveBtnRect(card_x, card_y, card_w, card_h, &btn_x, &btn_y, &btn_w, &btn_h);
+        if (btn_y + btn_h > clip_y0 && btn_y < clip_y1) {
+            bool save_hovered = (s_reset_confirm == RESET_CONFIRM_NONE && s_hover_load_save_slot == slot);
+            if (save_hovered) {
+                DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
+                                               ClampByte(tc->sel_r + 28), ClampByte(tc->sel_g + 28), ClampByte(tc->sel_b + 28), 240);
+                DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
+                                       tc->sel_brd_r, tc->sel_brd_g, tc->sel_brd_b, 250);
+            } else if (is_sel) {
+                DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
+                                               tc->inact_r, tc->inact_g, tc->inact_b, 215);
+                DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
+                                       tc->sel_brd_r, tc->sel_brd_g, tc->sel_brd_b, 200);
+            } else {
+                DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
+                                               10, 18, 36, 175);
+                DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
+                                       tc->inact_brd_r, tc->inact_brd_g, tc->inact_brd_b, 195);
+            }
+            if (btn_y >= clip_y0 && btn_y + btn_h <= clip_y1) {
+                const char *save_lbl = "[ Save ]";
+                int sw = MeasureSmallText(save_lbl);
+                uint32_t save_col = (save_hovered || is_sel) ? 0xFFFFFFFFu : tc->subtext_col;
+                DrawSmallText(pixels, stride, frame_h, btn_x + (btn_w - sw) / 2, btn_y + (s_menu_full_font ? 2 : 1), save_lbl, save_col);
+            }
         }
     }
 }
@@ -13863,6 +14558,32 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
     bool fx_active = (s_crt_preset != CRT_PRESET_OFF) ||
                      (s_bloom_preset != BLOOM_PRESET_OFF && s_bloom_intensity != BLOOM_INTENSITY_OFF);
     bool wp_active = (g_snes && g_snes->ppu) ? IsWindowPrefsActive(g_snes->ppu) : false;
+    bool capture_hd_ui = (g_config.mode7.enabled && !g_config.frame_blend &&
+                          g_config.output_method == kOutputMethod_OpenGL &&
+                          g_snes && g_snes->ppu && g_snes->ppu->hdCapture &&
+                          SnesHdCaptureFrame(g_snes->ppu->hdCapture) != NULL);
+
+    if (capture_hd_ui && frame_w > 0 && frame_h > 0) {
+        int needed = frame_w * frame_h;
+        if (needed > s_hd_ui_overlay_cap) {
+            uint32_t *resized = (uint32_t *)realloc(s_hd_ui_overlay, (size_t)needed * sizeof(uint32_t));
+            if (resized) {
+                s_hd_ui_overlay = resized;
+                s_hd_ui_overlay_cap = needed;
+            } else {
+                capture_hd_ui = false;
+            }
+        }
+        if (capture_hd_ui && s_hd_ui_overlay) {
+            memset(s_hd_ui_overlay, 0, (size_t)needed * sizeof(uint32_t));
+            s_hd_ui_w = frame_w;
+            s_hd_ui_h = frame_h;
+            s_hd_ui_stride = (int)(pitch / 4);
+            s_hd_ui_main_dst = (uint32_t *)dst;
+        }
+    } else {
+        s_hd_ui_main_dst = NULL;
+    }
 
     /* Cache post-CRT/Bloom frame for identical repeat presents (e.g. 100 Hz+
      * standing still, menus, dialogue, or paused drawer). */
@@ -13894,7 +14615,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         ((uint64_t)(menu_mosaic ? 1u : 0u) << 57) |
         ((uint64_t)(s_original_mode ? 1u : 0u) << 58);
 
-    bool can_use_fx_cache = fx_active && !has_subpix_shift && !has_interp_sprites && !wp_active &&
+    bool can_use_fx_cache = fx_active && !capture_hd_ui && !has_subpix_shift &&
+                            !has_interp_sprites && !wp_active &&
                             (s_pending_state_thumb_mask == 0);
     bool fx_cache_hit = can_use_fx_cache && s_fx_cache_valid &&
                         s_fx_cache_frame == s_frame_counter &&
@@ -13969,7 +14691,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         }
 
         /* 2. CRT filter effect */
-        if (s_crt_preset != CRT_PRESET_OFF) {
+        if (!capture_hd_ui && s_crt_preset != CRT_PRESET_OFF) {
             ApplyCrtFilter(dst, pitch, frame_w, frame_h,
                            s_crt_preset,
                            s_crt_density,
@@ -13981,7 +14703,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         }
 
         /* 3. General Bloom filter effect */
-        if (s_bloom_preset != BLOOM_PRESET_OFF && s_bloom_intensity != BLOOM_INTENSITY_OFF) {
+        if (!capture_hd_ui && s_bloom_preset != BLOOM_PRESET_OFF && s_bloom_intensity != BLOOM_INTENSITY_OFF) {
             ApplyBloomFilter(dst, pitch, frame_w, frame_h,
                              s_bloom_preset,
                              s_bloom_intensity,
@@ -14281,12 +15003,18 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
             /* Live dynamic description of highlighted option */
             static const char *const kGameDescs[GAME_OPT_COUNT] = {
-                "* Save full machine snapshot to Slot 1 (evermore.state1).",
-                "* Save full machine snapshot to Slot 2 (evermore.state2).",
-                "* Save full machine snapshot to Slot 3 (evermore.state3).",
-                "* Restore full machine snapshot from Slot 1.",
-                "* Restore full machine snapshot from Slot 2.",
-                "* Restore full machine snapshot from Slot 3.",
+                "* Save state to Slot 1 (asks Yes/No).",
+                "* Save state to Slot 2 (asks Yes/No).",
+                "* Save state to Slot 3 (asks Yes/No).",
+#ifdef __ANDROID__
+                "* Slot 1: A Load | X Save (Yes/No confirm).",
+                "* Slot 2: A Load | X Save (Yes/No confirm).",
+                "* Slot 3: A Load | X Save (Yes/No confirm).",
+#else
+                "* Slot 1: A/Click Load | X/[Save] Save",
+                "* Slot 2: A/Click Load | X/[Save] Save",
+                "* Slot 3: A/Click Load | X/[Save] Save",
+#endif
                 "* 4:3 pillarbox all maps, classic ring menu & checkerboard.",
 #ifdef __ANDROID__
                 "* Toggle the translucent on-screen touch controller overlay.",
@@ -14303,7 +15031,13 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 "* Save all settings and SRAM, then exit to desktop."
 #endif
             };
+            char hover_save_desc[64];
             const char *desc = (sel_row >= 0 && sel_row < GAME_OPT_COUNT) ? kGameDescs[sel_row] : "";
+            if (s_hover_load_save_slot >= 0 && s_hover_load_save_slot < 3) {
+                snprintf(hover_save_desc, sizeof(hover_save_desc),
+                         "* Save state to Slot %d (asks Yes/No).", s_hover_load_save_slot + 1);
+                desc = hover_save_desc;
+            }
             int desc_y = s_menu_full_font ? 186 : 189;
             if (s_menu_toast_timer > 0) {
                 s_menu_toast_timer--;
@@ -14484,6 +15218,11 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     snprintf(val_buf, sizeof(val_buf), "%s",
                              s_eliminate_lag_frames ? "ON (No Slowdown)" : "OFF (Original SNES)");
                     break;
+                case VIDEO_OPT_HD_MODE7:
+                    snprintf(label_buf, sizeof(label_buf), "HD Mode 7");
+                    snprintf(val_buf, sizeof(val_buf), "%s",
+                             s_original_mode ? "Off (Orig)" : (s_hd_mode7_enabled ? "On" : "Off"));
+                    break;
                 case VIDEO_OPT_RESET:
                     snprintf(label_buf, sizeof(label_buf), "[ Reset Video Settings to Default ]");
                     break;
@@ -14522,6 +15261,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 "* Unlocks high-refresh (100 Hz+) smooth subpixel camera scrolling.",
                 "* Subpixel sprite interpolation for smooth high-Hz entity motion.",
                 "* Runs 65816 CPU & DMA 4x faster between VBlanks to eliminate lag.",
+                "* Native-resolution HD Mode 7 affine & HDMA perspective rendering.",
                 "* Restores Video, Aspect, Scale & CRT to defaults."
             };
             const char *desc = (sel_row >= 0 && sel_row < VIDEO_OPT_COUNT) ? kVideoDescs[sel_row] : "";
@@ -15065,34 +15805,18 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
         /* Bottom separator */
         if (s_reset_confirm != RESET_CONFIRM_NONE) {
+            const char *title = "ARE YOU SURE?";
             const char *msg = "Reset settings to default?";
-            if (s_reset_confirm == RESET_CONFIRM_ALL) msg = "Reset ALL settings to default?";
-            else if (s_reset_confirm == RESET_CONFIRM_VIDEO) msg = "Reset Video settings to default?";
-            else if (s_reset_confirm == RESET_CONFIRM_CRT) msg = "Reset CRT settings to default?";
-            else if (s_reset_confirm == RESET_CONFIRM_BLOOM) msg = "Reset Bloom settings to default?";
-            else if (s_reset_confirm == RESET_CONFIRM_INPUT) msg = "Reset Input hotkeys to default?";
-            else if (s_reset_confirm == RESET_CONFIRM_EXIT_LAUNCHER) msg = "Exit to Launcher?";
-#ifdef __ANDROID__
-            else if (s_reset_confirm == RESET_CONFIRM_EXIT_DESKTOP) msg = "Exit to Android Launcher?";
-#else
-            else if (s_reset_confirm == RESET_CONFIRM_EXIT_DESKTOP) msg = "Exit to Desktop?";
-#endif
+            int dlg_x, dlg_y, dlg_w, dlg_h, yes_x, no_x, btn_y, btn_w, btn_h;
+            GetConfirmDialogLayout(s_reset_confirm, drawer_x, drawer_w,
+                                   &title, &msg, &dlg_x, &dlg_y, &dlg_w, &dlg_h,
+                                   &yes_x, &no_x, &btn_y, &btn_w, &btn_h);
+            int title_w = MeasureSmallText(title);
             int msg_w = MeasureSmallText(msg);
-            int dlg_w = (msg_w + 24 > 188) ? (msg_w + 24) : 188;
-            if (dlg_w > content_w - 8) dlg_w = content_w - 8;
-            int dlg_h = s_menu_full_font ? 60 : 54;
-            int dlg_x = content_x + (content_w - dlg_w) / 2;
-            int dlg_y = start_y + 42;
             DrawThemedWindowPanel(pixels, stride, frame_w, frame_h, dlg_x, dlg_y, dlg_w, dlg_h, 0, 2, true, false);
-            int title_w = MeasureSmallText("ARE YOU SURE?");
-            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - title_w) / 2, dlg_y + 8, "ARE YOU SURE?", 0xFFFFB040u);
+            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - title_w) / 2, dlg_y + 8, title, 0xFFFFB040u);
             DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - msg_w) / 2, dlg_y + (s_menu_full_font ? 22 : 20), msg, 0xFFFFFFFFu);
 
-            int btn_w = 54;
-            int btn_h = s_menu_full_font ? 15 : 14;
-            int yes_x = dlg_x + 30;
-            int no_x = dlg_x + dlg_w - 30 - btn_w;
-            int btn_y = dlg_y + (s_menu_full_font ? 37 : 33);
             int yes_tw = MeasureSmallText("YES");
             int no_tw  = MeasureSmallText("NO");
             DrawThemedHighlightRect(pixels, stride, frame_h, yes_x, btn_y, btn_w, btn_h, &tc, s_reset_confirm_choice == 0);
@@ -15404,6 +16128,11 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 is_checkbox = true;
                 is_checked = s_exp_2x_active;
                 snprintf(text_buf, sizeof(text_buf), "Double EXP (2x)");
+                break;
+            case DBG_WINDWALKER:
+                is_checkbox = true;
+                is_checked = ((g_ram[0x22E5u] & 0x08u) != 0u);
+                snprintf(text_buf, sizeof(text_buf), "Unlock Windwalker");
                 break;
             case DBG_DOG_FORM:
                 /* Right arrow beside option that cycles through dog forms */
@@ -15941,6 +16670,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         }
     }
 
+    s_hd_ui_main_dst = NULL;
     return 1;
 }
 

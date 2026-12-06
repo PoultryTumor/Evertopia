@@ -1789,7 +1789,7 @@ static void DrawPpuFrameWithPerf(void) {
   SnesHdView hd_view;
   if (g_config.mode7.enabled && !g_config.frame_blend) {
     hd = g_game->hd_frame ? g_game->hd_frame() :
-         !g_custom_frame ? SnesHdCaptureFrame(g_hd_capture) : NULL;
+         (g_game->compose_hd_overlay || !g_custom_frame) ? SnesHdCaptureFrame(g_hd_capture) : NULL;
   }
   g_hd_osd_active = hd && SnesHdFrameView(hd, &hd_view) &&
       hd_view.width == (unsigned)g_snes_width && hd_view.height == (unsigned)g_snes_height;
@@ -1799,8 +1799,13 @@ static void DrawPpuFrameWithPerf(void) {
     if (resized) { g_hd_osd = resized; g_hd_osd_capacity = count; }
     else g_hd_osd_active = false;
   }
-  if (g_hd_osd_active) for (unsigned y = 0; y < hd_view.height; ++y)
-    memcpy(g_hd_osd + y * hd_view.width, hd_view.lines[y].overlay, hd_view.width * 4);
+  if (g_hd_osd_active) {
+    for (unsigned y = 0; y < hd_view.height; ++y)
+      memcpy(g_hd_osd + y * hd_view.width, hd_view.lines[y].overlay, hd_view.width * 4);
+    if (g_game->compose_hd_overlay)
+      g_game->compose_hd_overlay(g_hd_osd, hd_view.width,
+                                 (int)hd_view.width, (int)hd_view.height);
+  }
   ComposeOsd(pixel_buffer, pitch, g_snes_width * render_scale,
              g_snes_height * render_scale, 2);
 #ifndef __ANDROID__
@@ -5202,8 +5207,11 @@ error_reading:;
       }
       if (game->menu_paused_tick) game->menu_paused_tick();
       if (paced_realtime) {
+        /* Paused menu ticks run at 1 nominal sim period; reusing the last guest
+         * frame's multi-period lag count (e.g. during a fade or screenshot stall)
+         * would throttle menu input & animations by that factor on every tick. */
         snes_host_clock_simulation_done(&video_clock, MonotonicSeconds(), false,
-                                        RtlLastFramePeriods());
+                                        1.0);
       } else {
         HostResetVideoClock(&video_clock, MonotonicSeconds(), g_simulation_hz, presentation_hz,
                       PresentationDecoupled() && !g_config.disable_frame_delay);

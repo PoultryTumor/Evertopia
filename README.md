@@ -8,6 +8,19 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+### v1.2.0
+- **HD Mode 7 Supersampled Affine Renderer & Settings Toggle:**
+  - Added an **HD Mode 7** toggle in **Settings → Video** (`On` by default, persisted in `Configs/video_config.json`), rendering Mode 7 ground/world-map planes at native HD resolution (`Mode7Scale = 16`) with per-scanline HDMA interpolation and crisp texel sampling, while **Original (SNES)** mode forces `HD Mode 7` off (`Off (Orig)`) for authentic 256×224 output.
+  - Fixed frosted-glass UI overlay compositing (`SoeComposeHdOverlay`) and 4:3 pillarbox bounds when GPU HD Mode 7 is active, as well as `menu_paused` 1:1 presentation pacing.
+- **Mode 7 Flight Stability, Widescreen Horizon & Mode 2 Cloud Fixes:**
+  - **Vertical Flight Jitter Fix:** Separated pre-HDMA vs. post-HDMA raster replay ordering in `ppu.c` and `beam_frame_driver.c` so 16-bit `$210E` writes across scanline boundaries no longer collide with Mode 7 HDMA channels, eliminating vertical jumping during Windwalker flight.
+  - **Smooth Widescreen Horizon Extension (`Map 53` / `54`):** Added `SoeBuildMode7HorizonExtras()` and `PpuGetLastM7StartLine()` to fit and extend the curved 4-row horizon-haze OAM strip (`slots 56..119`) smoothly into widescreen margins across banking/turning angles, with `0x7E91` sky-cap fill preventing exposed Mode 7 seams below the sky split.
+  - **Mode 2 OPT Cloud-Strip & Widescreen Edge Fix:** Fixed `PpuDrawBackground_4bpp_opt()` (`opt_vscroll = ppu->vScroll[2]`) so `BG3VOFS = 0` no longer underflows into garbage VRAM row 31 (eliminating scrambled vertical cloud strips while turning), and clamped widescreen OPT column lookups to prevent side-margin cloud cliffs.
+  - **Widescreen Map Defaults (`Configs/map_pillarbox.json`):** Enabled widescreen (`1`) for Mode 7 flight maps `53` and `70`.
+- **Debug Windwalker Unlock & Save-State Confirmation Dialog:**
+  - Added **`Unlock Windwalker`** to **Settings → Debug Tools** to toggle the Action/Command Ring Windwalker icon on demand.
+  - Added a **Yes/No confirmation dialog** (`SAVE STATE?` — defaulting to **NO**) for menu-initiated save-state actions across both the **SAVE STATE** (`Save State Slot 1`–`3`) rows and the 3 **LOAD STATE** preview cards (with clickable **`[ Save ]`** buttons), while preserving instant loading and instant keyboard/gamepad hotkeys (`F5`–`F7`), plus fixed `Esc` modal dismissal in `SlideMenuEventFilter()`.
+
 ### v1.1.7
 - **Customizable Menu & Debug Overlay Hotkeys (Issue #9):**
   - Added full gamepad and keyboard hotkey customization in **Settings → Input** (`Menu Hotkey (Pad)`, `Debug Hotkey (Pad)`, `Menu Hotkey (Key)`, `Debug Hotkey (Key)`, and `[ Reset Hotkeys to Default ]`), persisted in `Configs/input_config.json` (`SoeLoadInputConfig()` / `SoeSaveInputConfig()` / `SoeResetInputHotkeysToDefault()`).

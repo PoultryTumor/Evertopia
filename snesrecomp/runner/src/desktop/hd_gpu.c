@@ -104,7 +104,7 @@ static const char *fragment_source =
   "p=p*sampling+pixel%sampling;ivec2 n=p/scale;uvec4 object=texelFetch(object_plane,n,0);ivec4 cfg=texelFetch(metadata,ivec2(0,n.y),0);"
   "if(scale==1||cfg.x==1||object.a!=0u){rgb(texelFetch(native_plane,n,0).r);return;}"
   "ivec4 a=texelFetch(metadata,ivec2(1,n.y),0),b=texelFetch(metadata,ivec2(2,n.y),0),c=texelFetch(metadata,ivec2(3,n.y),0);"
-  "int x=b.z+n.x;if(x<b.w||x>=c.x){rgb(0u);return;}int sx=p.x%scale,sy=p.y%scale;"
+  "int x=b.z+n.x;if(x<b.w||x>=c.x){uint over=texelFetch(overlay_plane,n,0).r;uvec3 fg=uvec3((over>>16)&255u,(over>>8)&255u,over&255u);result=vec4(vec3(fg)/255.0,1.0);return;}int sx=p.x%scale,sy=p.y%scale;"
   "uint visible=object.b;uint index=0u;"
   "if((visible&99u)!=0u){ivec2 t=ivec2(coord(a.x,a.z,b.x,x,sx,sy),coord(a.y,a.w,b.y,x,sx,sy));\n"
   "#ifdef HD_AFFINE\n"

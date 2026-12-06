@@ -95,9 +95,12 @@ static void PpuUpdateWidescreenOamHistory(Ppu *ppu, int line);
 
 Ppu* ppu_init(void) {
   Ppu* ppu = calloc(1, sizeof(Ppu));  /* zero padding: saveload/co-sim hash determinism */
-  if (ppu)
+  if (ppu) {
     ppu->wsOamMotionGraceOn = 1;
-  ppu->wsOamMotionLastLine = -1;
+    ppu->wsOamMotionLastLine = -1;
+    ppu->wsCurM7StartLine = -1;
+    ppu->wsLastM7StartLine = -1;
+  }
   return ppu;
 }
 
@@ -128,6 +131,8 @@ void ppu_reset(Ppu* ppu) {
   ppu->vramIncrement = 1;
   ppu->wsOamMotionGraceOn = 1;
   ppu->wsOamMotionLastLine = -1;
+  ppu->wsCurM7StartLine = -1;
+  ppu->wsLastM7StartLine = -1;
 }
 
 void ppu_saveload(Ppu *ppu, SaveLoadInfo *sli) {
@@ -158,6 +163,8 @@ void PpuResetWidescreenOamHistory(Ppu *ppu) {
     return;
   ppu->wsOamMotionGraceOn = 1;
   ppu->wsOamMotionLastLine = -1;
+  ppu->wsCurM7StartLine = -1;
+  ppu->wsLastM7StartLine = -1;
   memset(ppu->wsOamMotionX, 0, sizeof(ppu->wsOamMotionX));
   memset(ppu->wsOamMotionSig, 0, sizeof(ppu->wsOamMotionSig));
   memset(ppu->wsOamMotionSeen, 0, sizeof(ppu->wsOamMotionSeen));
@@ -224,6 +231,9 @@ void PpuBeginDrawing(Ppu *ppu, uint8_t *pixels, size_t pitch, uint32_t render_fl
   ppu->renderPitch = (uint)pitch;
   ppu->renderBuffer = pixels;
   ppu->renderFlags = render_flags;
+  if (ppu->wsCurM7StartLine >= 0)
+    ppu->wsLastM7StartLine = ppu->wsCurM7StartLine;
+  ppu->wsCurM7StartLine = -1;
 }
 
 void PpuSetWidescreenLineEnhancer(Ppu *ppu,
@@ -326,6 +336,7 @@ static inline void PpuResetLayerPolicies(Ppu *ppu) {
   ppu->wsWindowExpandWindows = 0;
   ppu->wsViewAnchor = 0;
   ppu->wsOamFullXOn = 0;
+  memset(ppu->wsOamEdgeRepeatMask, 0, sizeof(ppu->wsOamEdgeRepeatMask));
 }
 
 int PpuWsExtraOverride(void) {
@@ -939,6 +950,10 @@ static void PpuDrawVisibleLine(Ppu *ppu, int line, bool pixels, bool live) {
     memset(&ppu->overlayBuffers[kPpuOverlaySource_Obj], 0,
            sizeof(ppu->overlayBuffers[kPpuOverlaySource_Obj]));
   ppu->lineHasSprites = !PPU_forcedBlank(ppu) && ppu_evaluateSprites(ppu, line - 1);
+  if (live && !s_guest_scope && !s_detached_line_depth &&
+      ppu->wsCurM7StartLine < 0 && PPU_mode(ppu) == 7) {
+    ppu->wsCurM7StartLine = (int16_t)(line - 1);
+  }
 
   if (!pixels) return;
 
@@ -1880,7 +1895,7 @@ static void PpuDrawBackground_4bpp_opt(Ppu *ppu, uint y, bool sub, uint layer,
   const unsigned hscroll = ppu->hScroll[layer];
   const unsigned vscroll = ppu->vScroll[layer];
   const unsigned opt_hscroll = ppu->hScroll[2];
-  const unsigned opt_vscroll = ppu->vScroll[2] - 1u;
+  const unsigned opt_vscroll = ppu->vScroll[2];
   const int opt_hrow = (opt_vscroll & opt_coord_mask) >> opt_shift;
   const int opt_vrow = ((opt_vscroll + 8) & opt_coord_mask) >> opt_shift;
   const uint16 enable = (uint16)(0x2000u << layer);
@@ -1902,11 +1917,16 @@ static void PpuDrawBackground_4bpp_opt(Ppu *ppu, uint y, bool sub, uint layer,
       const int source_screen_x = screen_x + sample_bias;
       unsigned hoffset = hscroll;
       unsigned voffset = vscroll;
-      if (source_screen_x < 8 - (int)(hscroll & 7)) {
+      if (source_screen_x < 8 - (int)(hscroll & 7) && !ppu->extraLeftCur) {
         /* The SNES cannot apply OPT to the leftmost source-tile column. */
       } else {
+        int opt_screen_x = source_screen_x;
+        if (opt_screen_x < 8 - (int)(hscroll & 7))
+          opt_screen_x = 8 - (int)(hscroll & 7);
+        else if (ppu->extraRightCur && opt_screen_x >= 256)
+          opt_screen_x = 255;
         const unsigned opt_pos =
-            (opt_hscroll + (unsigned)source_screen_x - 1) & opt_coord_mask;
+            (opt_hscroll + (unsigned)opt_screen_x - 1) & opt_coord_mask;
         const int opt_x = opt_pos >> opt_shift;
         const uint16 hcell = PpuReadTilemapEntry(ppu, 2, opt_x, opt_hrow);
         const uint16 vcell = PpuReadTilemapEntry(ppu, 2, opt_x, opt_vrow);
@@ -3633,6 +3653,67 @@ bool PpuComposeExtraObjects(const PpuExtraObject *objects,size_t count,
   return added;
 }
 
+/* Render one scanline row of a single OAM sprite into ppu->objBuffer within [spr_clip_left, spr_clip_right). */
+static bool PpuDrawOamSpriteRow(
+    Ppu *ppu, const uint16 *vram, int objAdr, int oam1, int row, int spriteSize,
+    int x, int native_x, int left_extra, int right_extra,
+    int spr_clip_left, int spr_clip_right,
+    int slot, unsigned first_slot, PpuZbufType z,
+    bool no_sprite_limits, bool extra_view, bool count_native,
+    bool capture_slot, bool obj_remove, const PpuOverlayCapture *obj_capture,
+    int *tilesFound, int *nativeTilesFound) {
+  for (int col = 0; col < spriteSize; col += 8) {
+    if (col + x <= -8 - left_extra || col + x >= 256 + right_extra)
+      continue;
+    if (count_native) {
+      const bool native_tile = col + native_x > -8 && col + native_x < 256;
+      if (native_tile && ++(*nativeTilesFound) > 34 && !no_sprite_limits) {
+        ppu->timeOver = true;
+        if (!extra_view) return true;
+        continue;
+      }
+    }
+    (*tilesFound)++;
+    if (col + x + 8 <= spr_clip_left || col + x >= spr_clip_right)
+      continue;
+    int usedCol = (oam1 & 0x4000) ? spriteSize - 1 - col : col;
+    int usedTile = ((((oam1 & 0xff) >> 4) + (row >> 3)) << 4) |
+                   (((oam1 & 0xf) + (usedCol >> 3)) & 0xf);
+    const uint16 *addr = &vram[(objAdr + usedTile * 16 + (row & 0x7)) & 0x7fff];
+    uint32 plane = addr[0] | (addr[8] << 16);
+    if (!plane)
+      continue;
+    int px_left = IntMax(spr_clip_left - (col + x), 0);
+    int px_right = IntMin(spr_clip_right - (col + x), 8);
+    if (px_left >= px_right)
+      continue;
+    PpuZbufType *dst = ppu->objBuffer.data + col + x + px_left + kPpuLineBorder;
+
+    for (int px = px_left; px < px_right; px++, dst++) {
+      int shift = (oam1 & 0x4000) ? px : 7 - px;
+      uint32 bits = plane >> shift;
+      int pixel = ((bits >> 0) & 1) | ((bits >> 7) & 2) |
+                  ((bits >> 14) & 4) | ((bits >> 21) & 8);
+      if (pixel == 0) continue;
+      if (capture_slot) {
+        int screen_x = col + x + px;
+        if (screen_x >= obj_capture->x0 && screen_x < obj_capture->x1) {
+          PpuZbufType *overlay =
+              &ppu->overlayBuffers[kPpuOverlaySource_Obj]
+                   .data[dst - ppu->objBuffer.data];
+          *overlay = z + pixel;
+          if (obj_remove) continue;
+        }
+      }
+      // Lower OAM indices are processed later and overwrite higher ones.
+      dst[0] = z + pixel;
+      if (ppu->extraObjectCount)
+        ppu->objectOrder[dst - ppu->objBuffer.data] = (uint64_t)((slot - first_slot) & 127) << 32;
+    }
+  }
+  return false;
+}
+
 static bool ppu_evaluateSprites(Ppu* ppu, int line) {
   if(ppu->extraObjectCount) {
     memset(ppu->objectColors,0,sizeof(ppu->objectColors));
@@ -3748,6 +3829,9 @@ static bool ppu_evaluateSprites(Ppu* ppu, int line) {
         slot < obj_capture->oamFirst + obj_capture->oamCount;
     const bool obj_remove = capture_slot &&
         (obj_capture->flags & kPpuOverlayFlag_RemoveFromGame) != 0;
+    const bool edge_repeat =
+        (ppu->wsOamEdgeRepeatMask[(index >> 4) & 15] & (1u << (slot & 7))) != 0 &&
+        !obj_remove && spriteSize > 0;
 
     int spr_clip_left = ws_clip_left ? 0 : -left_extra;
     int spr_clip_right = 256 + right_extra;
@@ -3756,56 +3840,37 @@ static bool ppu_evaluateSprites(Ppu* ppu, int line) {
       spr_clip_right = IntMin(spr_clip_right, world_clip_right);
     }
 
-    for(int col = 0; col < spriteSize; col += 8) {
-      if(col + x <= -8 - left_extra ||
-         col + x >= 256 + right_extra)
-        continue;
-      /* The original 34-sliver fetch budget covers the native view.
-       * Additional margin columns render in OAM order without taking
-       * that budget from native columns. Genuine native overflow still
-       * drops later native fetches, including within a large sprite. */
-      const bool native_tile = col + native_x > -8 && col + native_x < 256;
-      if(native_tile && ++nativeTilesFound > 34 && !no_sprite_limits) {
-        ppu->timeOver = true;
-        if (!extra_view) break;
-        continue;
-      }
-      tilesFound++;
-      if (col + x + 8 <= spr_clip_left || col + x >= spr_clip_right)
-        continue;
-      int usedCol = oam1 & 0x4000 ? spriteSize - 1 - col : col;
-      int usedTile = ((((oam1 & 0xff) >> 4) + (row >> 3)) << 4) |
-                     (((oam1 & 0xf) + (usedCol >> 3)) & 0xf);
-      const uint16 *addr = &vram[(objAdr + usedTile * 16 + (row & 0x7)) & 0x7fff];
-      uint32 plane = addr[0] | addr[8] << 16;
-      if (!plane)
-        continue;
-      int px_left = IntMax(spr_clip_left - (col + x), 0);
-      int px_right = IntMin(spr_clip_right - (col + x), 8);
-      if (px_left >= px_right)
-        continue;
-      PpuZbufType *dst = ppu->objBuffer.data + col + x + px_left + kPpuLineBorder;
+    if (PpuDrawOamSpriteRow(ppu, vram, objAdr, oam1, row, spriteSize,
+                            x, native_x, left_extra, right_extra,
+                            spr_clip_left, spr_clip_right,
+                            slot, first_slot, z,
+                            no_sprite_limits, extra_view, true,
+                            capture_slot, obj_remove, obj_capture,
+                            &tilesFound, &nativeTilesFound))
+      break;
 
-      for (int px = px_left; px < px_right; px++, dst++) {
-        int shift = oam1 & 0x4000 ? px : 7 - px;
-        uint32 bits = plane >> shift;
-        int pixel = (bits >> 0) & 1 | (bits >> 7) & 2 |
-                    (bits >> 14) & 4 | (bits >> 21) & 8;
-        if (pixel == 0) continue;
-        if (capture_slot) {
-          int screen_x = col + x + px;
-          if (screen_x >= obj_capture->x0 && screen_x < obj_capture->x1) {
-            PpuZbufType *overlay =
-                &ppu->overlayBuffers[kPpuOverlaySource_Obj]
-                     .data[dst - ppu->objBuffer.data];
-            *overlay = z + pixel;
-            if (obj_remove) continue;
-          }
+    if (edge_repeat && extra_view) {
+      if (x == 0 && left_extra > 0) {
+        for (int rx = -spriteSize; rx > -left_extra - spriteSize; rx -= spriteSize) {
+          PpuDrawOamSpriteRow(ppu, vram, objAdr, oam1, row, spriteSize,
+                              rx, rx, left_extra, right_extra,
+                              -left_extra, 0,
+                              slot, first_slot, z,
+                              no_sprite_limits, true, false,
+                              false, false, obj_capture,
+                              &tilesFound, &nativeTilesFound);
         }
-        // Lower OAM indices are processed later and overwrite higher ones.
-        dst[0] = z + pixel;
-        if(ppu->extraObjectCount)
-          ppu->objectOrder[dst-ppu->objBuffer.data]=(uint64_t)((slot-first_slot)&127)<<32;
+      }
+      if (x + spriteSize == 256 && right_extra > 0) {
+        for (int rx = 256; rx < 256 + right_extra; rx += spriteSize) {
+          PpuDrawOamSpriteRow(ppu, vram, objAdr, oam1, row, spriteSize,
+                              rx, rx, left_extra, right_extra,
+                              256, 256 + right_extra,
+                              slot, first_slot, z,
+                              no_sprite_limits, true, false,
+                              false, false, obj_capture,
+                              &tilesFound, &nativeTilesFound);
+        }
       }
     }
     if (!extra_view && nativeTilesFound > 34 && !no_sprite_limits)
@@ -3999,6 +4064,7 @@ typedef struct {
   PpuRasterEntry e[PPU_RASTER_MAX];
 } PpuRasterField;
 static PpuRasterField s_field[2];
+static uint8_t s_field_post_hdma[2][PPU_RASTER_MAX];
 static int s_raster_cur;             /* recording; the other is completed */
 static int s_raster_armed;
 static int s_raster_have_completed;
@@ -4045,6 +4111,8 @@ static void raster_snapshot(PpuRasterField *f, const Ppu *ppu) {
   f->hdmaen = g_snesrecomp_last_hdmaen;
   f->count = 0;
   f->dropped = 0;
+  memset(s_field_post_hdma[(f == &s_field[1]) ? 1 : 0], 0,
+         sizeof(s_field_post_hdma[0]));
 }
 
 void ppu_rasterBegin(Ppu *ppu) {
@@ -4077,6 +4145,7 @@ void ppu_rasterReset(void) {
   s_raster_rendering = 0;
   s_raster_render = NULL;
   s_raster_hdmaen_pending = 0;
+  memset(s_field_post_hdma, 0, sizeof(s_field_post_hdma));
 }
 
 void ppu_rasterRecord(uint16_t reg, uint16_t line, uint8_t val) {
@@ -4091,6 +4160,11 @@ void ppu_rasterRecord(uint16_t reg, uint16_t line, uint8_t val) {
     f->dropped++;
     return;
   }
+  /* Record whether this write landed at/after the scanline's H-blank HDMA
+   * slot (hPos == 1024 in snes.c) so replay does not interleave dma_doHdma()
+   * between consecutive CPU writes that spanned a scanline boundary. */
+  s_field_post_hdma[s_raster_cur][f->count] =
+      (g_snes && line < 225u && g_snes->hPos >= 1024u) ? 1u : 0u;
   f->e[f->count].key = raster_key(line);
   f->e[f->count].reg = reg;
   f->e[f->count].val = val;
@@ -4136,17 +4210,22 @@ static void raster_replay(Ppu *ppu, uint16_t reg, uint8_t val) {
   g_ppu_wlog_src = saved_src;
 }
 
-void ppu_rasterApplyLine(Ppu *ppu, int line) {
+static void raster_apply_until(Ppu *ppu, int line, bool stop_before_post_hdma) {
   const PpuRasterField *f = s_raster_render;
   uint16_t limit;
   if (!s_raster_armed || !f || line < 0) return;
   limit = raster_key((uint16_t)line);
+  const int render_idx = (f == &s_field[1]) ? 1 : 0;
   /* Entries are in beam order within a field, so a moving cursor is enough.
    * A write at line L lands mid-line on hardware; whole-line granularity
    * applies it from the line the host names on. Replaying through ppu_write
    * keeps the write-twice latch semantics: the latches were restored to the
    * field's start, and handlers write the two bytes in pairs. */
-  while (s_raster_next < f->count && f->e[s_raster_next].key <= limit) {
+  while (s_raster_next < f->count) {
+    const uint16_t k = f->e[s_raster_next].key;
+    if (k > limit) break;
+    if (stop_before_post_hdma && k == limit && s_field_post_hdma[render_idx][s_raster_next])
+      break;
     const uint16_t reg = f->e[s_raster_next].reg;
     const uint8_t val = f->e[s_raster_next].val;
     if (reg == 0x420C) {
@@ -4160,6 +4239,18 @@ void ppu_rasterApplyLine(Ppu *ppu, int line) {
     }
     s_raster_next++;
   }
+}
+
+void ppu_rasterApplyLine(Ppu *ppu, int line) {
+  raster_apply_until(ppu, line, false);
+}
+
+void ppu_rasterApplyLinePreHdma(Ppu *ppu, int line) {
+  raster_apply_until(ppu, line, true);
+}
+
+void ppu_rasterApplyLinePostHdma(Ppu *ppu, int line) {
+  raster_apply_until(ppu, line, false);
 }
 
 /* The render reconstructed the completed field. Writes the guest has made
@@ -4237,6 +4328,7 @@ bool ppu_rasterStateLoad(SaveLoadInfo *sli) {
   s_raster_have_completed = state.completed;
   s_raster_rendering = s_raster_next = s_raster_hdmaen_pending = 0;
   s_raster_render = NULL;
+  memset(s_field_post_hdma, 0, sizeof(s_field_post_hdma));
   return true;
 }
 
