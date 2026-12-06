@@ -380,12 +380,15 @@ typedef enum {
 
 /* Tab 4: Input Options */
 enum {
-    INPUT_OPT_VOLUME = 0,       /* Audio Volume 0%..100% */
-    INPUT_OPT_CONTROLLER = 1,   /* Active Gamepad info */
-    INPUT_OPT_KEYBINDS = 2,     /* Keybinds profile info */
-    INPUT_OPT_HOTKEY_MENU = 3,  /* Menu shortcut info */
-    INPUT_OPT_HOTKEY_DEBUG = 4, /* Debug shortcut info */
-    INPUT_OPT_COUNT = 5
+    INPUT_OPT_VOLUME = 0,           /* Audio Volume 0%..100% */
+    INPUT_OPT_CONTROLLER = 1,       /* Active Gamepad info */
+    INPUT_OPT_KEYBINDS = 2,         /* Keybinds profile info */
+    INPUT_OPT_HOTKEY_MENU_PAD = 3,  /* Menu Gamepad Hotkey */
+    INPUT_OPT_HOTKEY_DEBUG_PAD = 4, /* Debug Gamepad Hotkey */
+    INPUT_OPT_HOTKEY_MENU_KEY = 5,  /* Menu Keyboard Hotkey */
+    INPUT_OPT_HOTKEY_DEBUG_KEY = 6, /* Debug Keyboard Hotkey */
+    INPUT_OPT_RESET = 7,            /* [ Reset Hotkeys to Default ] */
+    INPUT_OPT_COUNT = 8
 };
 
 /* Tab 5: Help / ReadMe */
@@ -562,6 +565,7 @@ typedef enum {
     RESET_CONFIRM_VIDEO,
     RESET_CONFIRM_CRT,
     RESET_CONFIRM_BLOOM,
+    RESET_CONFIRM_INPUT,
     RESET_CONFIRM_EXIT_LAUNCHER,
     RESET_CONFIRM_EXIT_DESKTOP
 } SoeResetConfirmKind;
@@ -577,7 +581,74 @@ static bool s_map_badge_focused = false;
 static bool s_map_picker_open = false;  /* Number picker popup for map pillarbox mode */
 static uint32_t s_last_mouse_move_ticks = 0;
 static bool s_cursor_visible = true;
-static bool s_prev_pad_debug = false;   /* RT edge detector */
+static bool s_prev_pad_debug = false;   /* Debug gamepad hotkey edge detector */
+
+/* Customizable Menu & Debug Hotkeys (persisted in Configs/input_config.json) */
+#define SOE_PAD_BIT_A          (1u << 0)
+#define SOE_PAD_BIT_B          (1u << 1)
+#define SOE_PAD_BIT_X          (1u << 2)
+#define SOE_PAD_BIT_Y          (1u << 3)
+#define SOE_PAD_BIT_BACK       (1u << 4)
+/* bit 5 reserved: SDL_GAMEPAD_BUTTON_GUIDE is explicitly never used */
+#define SOE_PAD_BIT_START      (1u << 6)
+#define SOE_PAD_BIT_L3         (1u << 7)
+#define SOE_PAD_BIT_R3         (1u << 8)
+#define SOE_PAD_BIT_LB         (1u << 9)
+#define SOE_PAD_BIT_RB         (1u << 10)
+#define SOE_PAD_BIT_DPAD_UP    (1u << 11)
+#define SOE_PAD_BIT_DPAD_DOWN  (1u << 12)
+#define SOE_PAD_BIT_DPAD_LEFT  (1u << 13)
+#define SOE_PAD_BIT_DPAD_RIGHT (1u << 14)
+#define SOE_PAD_BIT_SHARE      (1u << 15) /* MISC1 */
+#define SOE_PAD_BIT_R4         (1u << 16) /* RIGHT_PADDLE1 */
+#define SOE_PAD_BIT_L4         (1u << 17) /* LEFT_PADDLE1 */
+#define SOE_PAD_BIT_R5         (1u << 18) /* RIGHT_PADDLE2 */
+#define SOE_PAD_BIT_L5         (1u << 19) /* LEFT_PADDLE2 */
+#define SOE_PAD_BIT_TOUCH      (1u << 20) /* TOUCHPAD */
+#define SOE_PAD_BIT_MISC2      (1u << 21)
+#define SOE_PAD_BIT_MISC3      (1u << 22)
+#define SOE_PAD_BIT_MISC4      (1u << 23)
+#define SOE_PAD_BIT_MISC5      (1u << 24)
+#define SOE_PAD_BIT_MISC6      (1u << 25)
+#define SOE_PAD_BIT_LT         (1u << 26)
+#define SOE_PAD_BIT_RT         (1u << 27)
+
+typedef enum {
+    SOE_KEY_MODE_DEFAULT = 0, /* Menu: F1 / Esc, Debug: F2 / Grave */
+    SOE_KEY_MODE_CUSTOM  = 1, /* Specific SDL_Scancode */
+    SOE_KEY_MODE_NONE    = 2  /* Disabled */
+} SoeKeyHotkeyMode;
+
+typedef enum {
+    SOE_PAGER_LB_RB = 0,
+    SOE_PAGER_LT_RT = 1,
+    SOE_PAGER_NONE  = 2
+} SoePadPagerMode;
+
+enum {
+    HOTKEY_CAPTURE_NONE = 0,
+    HOTKEY_CAPTURE_MENU_PAD,
+    HOTKEY_CAPTURE_DEBUG_PAD,
+    HOTKEY_CAPTURE_MENU_KEY,
+    HOTKEY_CAPTURE_DEBUG_KEY
+};
+
+static uint32_t s_menu_pad_hotkey = SOE_PAD_BIT_LT;
+static uint32_t s_debug_pad_hotkey = SOE_PAD_BIT_RT;
+static SoeKeyHotkeyMode s_menu_key_mode = SOE_KEY_MODE_DEFAULT;
+static SDL_Scancode s_menu_key_sc = SDL_SCANCODE_F1;
+static SoeKeyHotkeyMode s_debug_key_mode = SOE_KEY_MODE_DEFAULT;
+static SDL_Scancode s_debug_key_sc = SDL_SCANCODE_F2;
+
+static int s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+static bool s_capture_wait_release = false;
+static uint32_t s_capture_combo_mask = 0;
+static uint64_t s_capture_combo_start_ms = 0;
+static uint64_t s_capture_deadline_ms = 0;
+static uint64_t s_capture_open_ms = 0;
+static uint32_t s_pad_wait_release_mask = 0;
+static bool s_key_wait_release = false;
+static bool s_pending_bind_event = false;
 
 /* Per-map pillarbox configuration (0 = Pillarboxed / Black Overlay, 1 = Widescreen, 2 = Custom/Future) */
 static uint8_t s_map_pillarbox[256];
@@ -2991,6 +3062,642 @@ static void SoeLoadDebugConfig(void)
         else if (sscanf(line, " \"fix_dog_leveling\": %d", &val) == 1) s_fix_dog_leveling = (val != 0);
         else if (sscanf(line, " \"fix_softlocks\": %d", &val) == 1) s_fix_softlocks = (val != 0);
         else if (sscanf(line, " \"jukebox_keep_song\": %d", &val) == 1) s_jukebox_lock_song = (val != 0);
+    }
+    fclose(f);
+}
+
+static char SoeAsciiLower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static bool SoeStrEqCi(const char *a, const char *b)
+{
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (SoeAsciiLower(*a) != SoeAsciiLower(*b)) return false;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static void SoeTrimStr(char *s)
+{
+    if (!s) return;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' ||
+                       s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        s[--len] = '\0';
+    }
+    size_t lead = 0;
+    while (s[lead] == ' ' || s[lead] == '\t') lead++;
+    if (lead > 0) {
+        memmove(s, s + lead, len - lead + 1);
+    }
+}
+
+typedef struct {
+    uint32_t bit;
+    const char *name;
+    const char *alias;
+} SoePadBitDef;
+
+static const SoePadBitDef kSoePadBits[] = {
+    { SOE_PAD_BIT_LT,         "LT",        "L2" },
+    { SOE_PAD_BIT_RT,         "RT",        "R2" },
+    { SOE_PAD_BIT_LB,         "LB",        "L1" },
+    { SOE_PAD_BIT_RB,         "RB",        "R1" },
+    { SOE_PAD_BIT_L3,         "L3",        "LeftStick" },
+    { SOE_PAD_BIT_R3,         "R3",        "RightStick" },
+    { SOE_PAD_BIT_BACK,       "Back",      "Select" },
+    { SOE_PAD_BIT_START,      "Start",     NULL },
+    { SOE_PAD_BIT_SHARE,      "Share",     "Misc1" },
+    { SOE_PAD_BIT_TOUCH,      "Touch",     "Touchpad" },
+    { SOE_PAD_BIT_L4,         "L4",        "LeftPaddle1" },
+    { SOE_PAD_BIT_R4,         "R4",        "RightPaddle1" },
+    { SOE_PAD_BIT_L5,         "L5",        "LeftPaddle2" },
+    { SOE_PAD_BIT_R5,         "R5",        "RightPaddle2" },
+    { SOE_PAD_BIT_A,          "A",         "South" },
+    { SOE_PAD_BIT_B,          "B",         "East" },
+    { SOE_PAD_BIT_X,          "X",         "West" },
+    { SOE_PAD_BIT_Y,          "Y",         "North" },
+    { SOE_PAD_BIT_DPAD_UP,    "DUp",       "DpadUp" },
+    { SOE_PAD_BIT_DPAD_DOWN,  "DDn",       "DpadDown" },
+    { SOE_PAD_BIT_DPAD_LEFT,  "DLf",       "DpadLeft" },
+    { SOE_PAD_BIT_DPAD_RIGHT, "DRt",       "DpadRight" },
+    { SOE_PAD_BIT_MISC2,      "Misc2",     NULL },
+    { SOE_PAD_BIT_MISC3,      "Misc3",     NULL },
+    { SOE_PAD_BIT_MISC4,      "Misc4",     NULL },
+    { SOE_PAD_BIT_MISC5,      "Misc5",     NULL },
+    { SOE_PAD_BIT_MISC6,      "Misc6",     NULL },
+};
+
+static const struct {
+    uint32_t mask;
+    const char *label;
+} kPadHotkeyPresets[] = {
+    { SOE_PAD_BIT_LT,                       "LT" },
+    { SOE_PAD_BIT_LB,                       "LB" },
+    { SOE_PAD_BIT_RT,                       "RT" },
+    { SOE_PAD_BIT_RB,                       "RB" },
+    { SOE_PAD_BIT_L3,                       "L3" },
+    { SOE_PAD_BIT_R3,                       "R3" },
+    { SOE_PAD_BIT_SHARE,                    "Share" },
+    { SOE_PAD_BIT_TOUCH,                    "Touch" },
+    { SOE_PAD_BIT_LB | SOE_PAD_BIT_RB,      "LB+RB" },
+    { SOE_PAD_BIT_LT | SOE_PAD_BIT_RT,      "LT+RT" },
+    { SOE_PAD_BIT_L3 | SOE_PAD_BIT_R3,      "L3+R3" },
+    { SOE_PAD_BIT_BACK | SOE_PAD_BIT_LB,    "Back+LB" },
+    { SOE_PAD_BIT_BACK | SOE_PAD_BIT_RB,    "Back+RB" },
+    { SOE_PAD_BIT_BACK | SOE_PAD_BIT_START, "Back+Start" },
+    { SOE_PAD_BIT_L4,                       "L4" },
+    { SOE_PAD_BIT_R4,                       "R4" },
+    { SOE_PAD_BIT_L5,                       "L5" },
+    { SOE_PAD_BIT_R5,                       "R5" },
+    { SOE_PAD_BIT_BACK,                     "Back" },
+    { SOE_PAD_BIT_START,                    "Start" },
+    { 0u,                                   "None" },
+};
+
+typedef struct {
+    SoeKeyHotkeyMode mode;
+    SDL_Scancode sc;
+} SoeKeyPreset;
+
+static const SoeKeyPreset kMenuKeyPresets[] = {
+    { SOE_KEY_MODE_DEFAULT, SDL_SCANCODE_F1 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_F1 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_F3 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_F4 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_F8 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_HOME },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_INSERT },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_END },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_DELETE },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_GRAVE },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_BACKSLASH },
+    { SOE_KEY_MODE_NONE,    SDL_SCANCODE_UNKNOWN },
+};
+
+static const SoeKeyPreset kDebugKeyPresets[] = {
+    { SOE_KEY_MODE_DEFAULT, SDL_SCANCODE_F2 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_F2 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_F3 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_F4 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_F8 },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_GRAVE },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_HOME },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_INSERT },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_END },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_DELETE },
+    { SOE_KEY_MODE_CUSTOM,  SDL_SCANCODE_BACKSLASH },
+    { SOE_KEY_MODE_NONE,    SDL_SCANCODE_UNKNOWN },
+};
+
+static void FormatPadHotkeyLabel(uint32_t mask, char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    if (mask == 0u) {
+        snprintf(out, cap, "None");
+        return;
+    }
+    for (size_t i = 0; i < sizeof(kPadHotkeyPresets) / sizeof(kPadHotkeyPresets[0]); i++) {
+        if (kPadHotkeyPresets[i].mask == mask) {
+            snprintf(out, cap, "%s", kPadHotkeyPresets[i].label);
+            return;
+        }
+    }
+    out[0] = '\0';
+    for (size_t i = 0; i < sizeof(kSoePadBits) / sizeof(kSoePadBits[0]); i++) {
+        if ((mask & kSoePadBits[i].bit) != 0u) {
+            if (out[0] != '\0') {
+                strncat(out, "+", cap - strlen(out) - 1);
+            }
+            strncat(out, kSoePadBits[i].name, cap - strlen(out) - 1);
+        }
+    }
+    if (out[0] == '\0') {
+        snprintf(out, cap, "None");
+    }
+}
+
+static bool ParsePadHotkeyString(const char *str, uint32_t *out_mask)
+{
+    if (!str || !out_mask) return false;
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s", str);
+    SoeTrimStr(buf);
+    if (buf[0] == '\0' || SoeStrEqCi(buf, "None") || SoeStrEqCi(buf, "Off")) {
+        *out_mask = 0u;
+        return true;
+    }
+    uint32_t mask = 0u;
+    char *p = buf;
+    while (p && *p) {
+        char *plus = strchr(p, '+');
+        if (plus) *plus = '\0';
+        SoeTrimStr(p);
+        if (*p == '\0') return false;
+        if (SoeStrEqCi(p, "Guide")) return false; /* Never allow Xbox Guide button */
+
+        uint32_t matched = 0u;
+        for (size_t i = 0; i < sizeof(kSoePadBits) / sizeof(kSoePadBits[0]); i++) {
+            if (SoeStrEqCi(p, kSoePadBits[i].name) ||
+                (kSoePadBits[i].alias && SoeStrEqCi(p, kSoePadBits[i].alias))) {
+                matched = kSoePadBits[i].bit;
+                break;
+            }
+        }
+        if (matched == 0u) {
+            if (SoeStrEqCi(p, "LeftTrigger")) matched = SOE_PAD_BIT_LT;
+            else if (SoeStrEqCi(p, "RightTrigger")) matched = SOE_PAD_BIT_RT;
+            else if (SoeStrEqCi(p, "LeftShoulder")) matched = SOE_PAD_BIT_LB;
+            else if (SoeStrEqCi(p, "RightShoulder")) matched = SOE_PAD_BIT_RB;
+        }
+        if (matched == 0u) return false;
+        mask |= matched;
+        p = plus ? (plus + 1) : NULL;
+    }
+    *out_mask = mask;
+    return true;
+}
+
+static void FormatKeyHotkeyLabel(bool is_debug, SoeKeyHotkeyMode mode, SDL_Scancode sc,
+                                 bool short_tab, char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    if (mode == SOE_KEY_MODE_NONE || (mode == SOE_KEY_MODE_CUSTOM && sc == SDL_SCANCODE_UNKNOWN)) {
+        snprintf(out, cap, "%s", short_tab ? "" : "None");
+        return;
+    }
+    if (mode == SOE_KEY_MODE_DEFAULT) {
+        if (is_debug) {
+            snprintf(out, cap, "%s", short_tab ? "F2" : "F2 / `");
+        } else {
+            snprintf(out, cap, "%s", short_tab ? "F1" : "F1 / Esc");
+        }
+        return;
+    }
+    if (sc == SDL_SCANCODE_GRAVE) {
+        snprintf(out, cap, "%s", short_tab ? "`" : "Grave (`)");
+        return;
+    }
+    if (sc == SDL_SCANCODE_BACKSLASH) {
+        snprintf(out, cap, "%s", short_tab ? "\\" : "Backslash");
+        return;
+    }
+    if (short_tab) {
+        switch (sc) {
+        case SDL_SCANCODE_INSERT:    snprintf(out, cap, "Ins"); return;
+        case SDL_SCANCODE_DELETE:    snprintf(out, cap, "Del"); return;
+        case SDL_SCANCODE_BACKSPACE: snprintf(out, cap, "Bksp"); return;
+        case SDL_SCANCODE_PAGEUP:    snprintf(out, cap, "PgUp"); return;
+        case SDL_SCANCODE_PAGEDOWN:  snprintf(out, cap, "PgDn"); return;
+        case SDL_SCANCODE_ESCAPE:    snprintf(out, cap, "Esc"); return;
+        case SDL_SCANCODE_RETURN:    snprintf(out, cap, "Enter"); return;
+        default: break;
+        }
+    }
+    const char *name = SDL_GetScancodeName(sc);
+    if (name && name[0]) {
+        snprintf(out, cap, "%s", name);
+    } else {
+        snprintf(out, cap, "Key%d", (int)sc);
+    }
+}
+
+static void FormatKeyHotkeyConfigToken(SoeKeyHotkeyMode mode, SDL_Scancode sc,
+                                       char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    if (mode == SOE_KEY_MODE_DEFAULT) {
+        snprintf(out, cap, "Default");
+    } else if (mode == SOE_KEY_MODE_NONE || sc == SDL_SCANCODE_UNKNOWN) {
+        snprintf(out, cap, "None");
+    } else if (sc == SDL_SCANCODE_GRAVE) {
+        snprintf(out, cap, "Grave");
+    } else if (sc == SDL_SCANCODE_BACKSLASH) {
+        snprintf(out, cap, "Backslash");
+    } else {
+        const char *name = SDL_GetScancodeName(sc);
+        snprintf(out, cap, "%s", (name && name[0]) ? name : "None");
+    }
+}
+
+static bool ParseKeyHotkeyString(bool is_debug, const char *str,
+                                 SoeKeyHotkeyMode *out_mode, SDL_Scancode *out_sc)
+{
+    if (!str || !out_mode || !out_sc) return false;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", str);
+    SoeTrimStr(buf);
+    if (buf[0] == '\0' || SoeStrEqCi(buf, "Default") ||
+        (!is_debug && (SoeStrEqCi(buf, "F1 / Esc") || SoeStrEqCi(buf, "F1+Esc"))) ||
+        (is_debug && (SoeStrEqCi(buf, "F2 / `") || SoeStrEqCi(buf, "F2+Grave")))) {
+        *out_mode = SOE_KEY_MODE_DEFAULT;
+        *out_sc = is_debug ? SDL_SCANCODE_F2 : SDL_SCANCODE_F1;
+        return true;
+    }
+    if (SoeStrEqCi(buf, "None") || SoeStrEqCi(buf, "Off")) {
+        *out_mode = SOE_KEY_MODE_NONE;
+        *out_sc = SDL_SCANCODE_UNKNOWN;
+        return true;
+    }
+    SDL_Scancode sc = SDL_SCANCODE_UNKNOWN;
+    if (SoeStrEqCi(buf, "Grave") || strcmp(buf, "`") == 0) {
+        sc = SDL_SCANCODE_GRAVE;
+    } else if (SoeStrEqCi(buf, "Backslash") || strcmp(buf, "\\") == 0) {
+        sc = SDL_SCANCODE_BACKSLASH;
+    } else {
+        sc = SDL_GetScancodeFromName(buf);
+    }
+    if (sc == SDL_SCANCODE_UNKNOWN) return false;
+    *out_mode = SOE_KEY_MODE_CUSTOM;
+    *out_sc = sc;
+    return true;
+}
+
+static bool IsMenuKeyScancode(SDL_Scancode sc)
+{
+    if (s_menu_key_mode == SOE_KEY_MODE_DEFAULT) {
+        return sc == SDL_SCANCODE_F1 || sc == SDL_SCANCODE_ESCAPE;
+    }
+    if (s_menu_key_mode == SOE_KEY_MODE_CUSTOM && s_menu_key_sc != SDL_SCANCODE_UNKNOWN) {
+        return sc == s_menu_key_sc;
+    }
+    return false;
+}
+
+static bool IsDebugKeyScancode(SDL_Scancode sc)
+{
+    if (s_debug_key_mode == SOE_KEY_MODE_DEFAULT) {
+        return sc == SDL_SCANCODE_F2 || sc == SDL_SCANCODE_GRAVE;
+    }
+    if (s_debug_key_mode == SOE_KEY_MODE_CUSTOM && s_debug_key_sc != SDL_SCANCODE_UNKNOWN) {
+        return sc == s_debug_key_sc;
+    }
+    return false;
+}
+
+static bool IsMenuKeyDown(const bool *ks, int num_keys)
+{
+    if (!ks || num_keys <= 0) return false;
+    if (s_menu_key_mode == SOE_KEY_MODE_DEFAULT) {
+        return (SDL_SCANCODE_F1 < num_keys && ks[SDL_SCANCODE_F1]) ||
+               (SDL_SCANCODE_ESCAPE < num_keys && ks[SDL_SCANCODE_ESCAPE]);
+    }
+    if (s_menu_key_mode == SOE_KEY_MODE_CUSTOM &&
+        s_menu_key_sc != SDL_SCANCODE_UNKNOWN &&
+        (int)s_menu_key_sc < num_keys) {
+        return ks[s_menu_key_sc];
+    }
+    return false;
+}
+
+#if SNESRECOMP_SDL3
+static uint32_t ReadPadMaskFromGamepad(SDL_Gamepad *gp)
+{
+    if (!gp) return 0u;
+    uint32_t held = 0u;
+    static const struct {
+        SDL_GamepadButton btn;
+        uint32_t bit;
+    } kBtnMap[] = {
+        { SDL_GAMEPAD_BUTTON_SOUTH,          SOE_PAD_BIT_A },
+        { SDL_GAMEPAD_BUTTON_EAST,           SOE_PAD_BIT_B },
+        { SDL_GAMEPAD_BUTTON_WEST,           SOE_PAD_BIT_X },
+        { SDL_GAMEPAD_BUTTON_NORTH,          SOE_PAD_BIT_Y },
+        { SDL_GAMEPAD_BUTTON_BACK,           SOE_PAD_BIT_BACK },
+        /* Explicitly never read SDL_GAMEPAD_BUTTON_GUIDE */
+        { SDL_GAMEPAD_BUTTON_START,          SOE_PAD_BIT_START },
+        { SDL_GAMEPAD_BUTTON_LEFT_STICK,     SOE_PAD_BIT_L3 },
+        { SDL_GAMEPAD_BUTTON_RIGHT_STICK,    SOE_PAD_BIT_R3 },
+        { SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,  SOE_PAD_BIT_LB },
+        { SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, SOE_PAD_BIT_RB },
+        { SDL_GAMEPAD_BUTTON_DPAD_UP,        SOE_PAD_BIT_DPAD_UP },
+        { SDL_GAMEPAD_BUTTON_DPAD_DOWN,      SOE_PAD_BIT_DPAD_DOWN },
+        { SDL_GAMEPAD_BUTTON_DPAD_LEFT,      SOE_PAD_BIT_DPAD_LEFT },
+        { SDL_GAMEPAD_BUTTON_DPAD_RIGHT,     SOE_PAD_BIT_DPAD_RIGHT },
+        { SDL_GAMEPAD_BUTTON_MISC1,          SOE_PAD_BIT_SHARE },
+        { SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1,  SOE_PAD_BIT_R4 },
+        { SDL_GAMEPAD_BUTTON_LEFT_PADDLE1,   SOE_PAD_BIT_L4 },
+        { SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2,  SOE_PAD_BIT_R5 },
+        { SDL_GAMEPAD_BUTTON_LEFT_PADDLE2,   SOE_PAD_BIT_L5 },
+        { SDL_GAMEPAD_BUTTON_TOUCHPAD,       SOE_PAD_BIT_TOUCH },
+        { SDL_GAMEPAD_BUTTON_MISC2,          SOE_PAD_BIT_MISC2 },
+        { SDL_GAMEPAD_BUTTON_MISC3,          SOE_PAD_BIT_MISC3 },
+        { SDL_GAMEPAD_BUTTON_MISC4,          SOE_PAD_BIT_MISC4 },
+        { SDL_GAMEPAD_BUTTON_MISC5,          SOE_PAD_BIT_MISC5 },
+        { SDL_GAMEPAD_BUTTON_MISC6,          SOE_PAD_BIT_MISC6 },
+    };
+    for (size_t i = 0; i < sizeof(kBtnMap) / sizeof(kBtnMap[0]); i++) {
+        if (SDL_GetGamepadButton(gp, kBtnMap[i].btn)) {
+            held |= kBtnMap[i].bit;
+        }
+    }
+    if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) {
+        held |= SOE_PAD_BIT_LT;
+    }
+    if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) {
+        held |= SOE_PAD_BIT_RT;
+    }
+    return held;
+}
+
+static uint32_t ReadAllGamepadsMask(void)
+{
+    uint32_t held = 0u;
+    int num_pads = 0;
+    SDL_JoystickID *pad_ids = SDL_GetGamepads(&num_pads);
+    if (pad_ids) {
+        for (int i = 0; i < num_pads; i++) {
+            SDL_Gamepad *gp = SDL_GetGamepadFromID(pad_ids[i]);
+            held |= ReadPadMaskFromGamepad(gp);
+        }
+        SDL_free(pad_ids);
+    }
+    return held;
+}
+
+static bool PadHotkeyMatchedAnyPad(uint32_t target_mask)
+{
+    if (target_mask == 0u) return false;
+    int num_pads = 0;
+    SDL_JoystickID *pad_ids = SDL_GetGamepads(&num_pads);
+    bool matched = false;
+    if (pad_ids) {
+        for (int i = 0; i < num_pads; i++) {
+            SDL_Gamepad *gp = SDL_GetGamepadFromID(pad_ids[i]);
+            if (!gp) continue;
+            uint32_t held = ReadPadMaskFromGamepad(gp);
+            if ((held & target_mask) == target_mask) {
+                matched = true;
+                break;
+            }
+        }
+        SDL_free(pad_ids);
+    }
+    return matched;
+}
+#endif
+
+static SoePadPagerMode GetActivePadPagerMode(void)
+{
+    uint32_t used = s_menu_pad_hotkey | s_debug_pad_hotkey;
+    bool conflict_lb_rb = (used & (SOE_PAD_BIT_LB | SOE_PAD_BIT_RB)) != 0u;
+    bool conflict_lt_rt = (used & (SOE_PAD_BIT_LT | SOE_PAD_BIT_RT)) != 0u;
+    if (!conflict_lb_rb) return SOE_PAGER_LB_RB;
+    if (!conflict_lt_rt) return SOE_PAGER_LT_RT;
+    return SOE_PAGER_NONE;
+}
+
+static const char *GetActivePadPagerLabel(void)
+{
+    switch (GetActivePadPagerMode()) {
+    case SOE_PAGER_LB_RB: return "LB/RB";
+    case SOE_PAGER_LT_RT: return "LT/RT";
+    default:              return "[/]";
+    }
+}
+
+static void GetStartupHintTabsLayout(char *out_left, size_t left_cap,
+                                     char *out_right, size_t right_cap,
+                                     int *out_lw, int *out_rw)
+{
+    char m_pad[32], m_key[32], d_pad[32], d_key[32];
+    char l_buf[64], r_buf[64];
+
+    if (s_menu_pad_hotkey != 0u) {
+        FormatPadHotkeyLabel(s_menu_pad_hotkey, m_pad, sizeof(m_pad));
+    } else {
+        m_pad[0] = '\0';
+    }
+    FormatKeyHotkeyLabel(false, s_menu_key_mode, s_menu_key_sc, true, m_key, sizeof(m_key));
+
+    if (m_pad[0] && m_key[0]) {
+        snprintf(l_buf, sizeof(l_buf), "Menu [%s/%s]", m_pad, m_key);
+    } else if (m_pad[0]) {
+        snprintf(l_buf, sizeof(l_buf), "Menu [%s]", m_pad);
+    } else if (m_key[0]) {
+        snprintf(l_buf, sizeof(l_buf), "Menu [%s]", m_key);
+    } else {
+        snprintf(l_buf, sizeof(l_buf), "Menu [Click]");
+    }
+
+    if (s_debug_pad_hotkey != 0u) {
+        FormatPadHotkeyLabel(s_debug_pad_hotkey, d_pad, sizeof(d_pad));
+    } else {
+        d_pad[0] = '\0';
+    }
+    FormatKeyHotkeyLabel(true, s_debug_key_mode, s_debug_key_sc, true, d_key, sizeof(d_key));
+
+    if (d_pad[0] && d_key[0]) {
+        snprintf(r_buf, sizeof(r_buf), "Debug [Hold %s/%s]", d_pad, d_key);
+    } else if (d_pad[0]) {
+        snprintf(r_buf, sizeof(r_buf), "Debug [Hold %s]", d_pad);
+    } else if (d_key[0]) {
+        snprintf(r_buf, sizeof(r_buf), "Debug [%s]", d_key);
+    } else {
+        snprintf(r_buf, sizeof(r_buf), "Debug [Off]");
+    }
+
+    if (out_left && left_cap > 0) snprintf(out_left, left_cap, "%s", l_buf);
+    if (out_right && right_cap > 0) snprintf(out_right, right_cap, "%s", r_buf);
+
+    bool prev_ff = s_draw_full_font;
+    s_draw_full_font = false;
+    int lw = MeasureSmallText(l_buf) + 10;
+    int rw = MeasureSmallText(r_buf) + 11;
+    s_draw_full_font = prev_ff;
+
+    if (lw < 54) lw = 54;
+    if (rw < 60) rw = 60;
+    if (out_lw) *out_lw = lw;
+    if (out_rw) *out_rw = rw;
+}
+
+static void GetPrimaryGamepadDisplay(char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+#if SNESRECOMP_SDL3
+    int num_pads = 0;
+    SDL_JoystickID *pad_ids = SDL_GetGamepads(&num_pads);
+    if (pad_ids) {
+        if (num_pads > 0) {
+            SDL_Gamepad *gp = SDL_GetGamepadFromID(pad_ids[0]);
+            const char *name = gp ? SDL_GetGamepadName(gp) : NULL;
+            if (name && name[0]) {
+                snprintf(out, cap, "%s", name);
+                SDL_free(pad_ids);
+                return;
+            }
+        }
+        SDL_free(pad_ids);
+    }
+#endif
+    snprintf(out, cap, "Player 1 (Auto-detected)");
+}
+
+static bool IsKeybindsIniPresent(void)
+{
+    FILE *f = fopen("Configs/keybinds.ini", "r");
+    if (f) { fclose(f); return true; }
+    f = fopen("keybinds.ini", "r");
+    if (f) { fclose(f); return true; }
+    return false;
+}
+
+static const char *GetInputConfigFilePath(void)
+{
+    static char s_path[512] = {0};
+    if (s_path[0] == '\0') {
+        FILE *f = fopen("Configs/input_config.json", "r");
+        if (f) {
+            fclose(f);
+            snprintf(s_path, sizeof(s_path), "Configs/input_config.json");
+            return s_path;
+        }
+        FILE *fv = fopen("Configs/video_config.json", "r");
+        if (fv) {
+            fclose(fv);
+            snprintf(s_path, sizeof(s_path), "Configs/input_config.json");
+            return s_path;
+        }
+        const char *base = SDL_GetBasePath();
+        if (base) {
+            snprintf(s_path, sizeof(s_path), "%sConfigs/input_config.json", base);
+            return s_path;
+        }
+        snprintf(s_path, sizeof(s_path), "Configs/input_config.json");
+    }
+    return s_path;
+}
+
+static void SoeResetInputHotkeysToDefault(void)
+{
+    s_menu_pad_hotkey = SOE_PAD_BIT_LT;
+    s_debug_pad_hotkey = SOE_PAD_BIT_RT;
+    s_menu_key_mode = SOE_KEY_MODE_DEFAULT;
+    s_menu_key_sc = SDL_SCANCODE_F1;
+    s_debug_key_mode = SOE_KEY_MODE_DEFAULT;
+    s_debug_key_sc = SDL_SCANCODE_F2;
+    s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+    s_pad_wait_release_mask = 0u;
+    s_key_wait_release = false;
+}
+
+static void SoeSaveInputConfig(void)
+{
+    soe_mkdir("Configs");
+    const char *path = GetInputConfigFilePath();
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+
+    char menu_pad[64], debug_pad[64], menu_key[64], debug_key[64];
+    FormatPadHotkeyLabel(s_menu_pad_hotkey, menu_pad, sizeof(menu_pad));
+    FormatPadHotkeyLabel(s_debug_pad_hotkey, debug_pad, sizeof(debug_pad));
+    FormatKeyHotkeyConfigToken(s_menu_key_mode, s_menu_key_sc, menu_key, sizeof(menu_key));
+    FormatKeyHotkeyConfigToken(s_debug_key_mode, s_debug_key_sc, debug_key, sizeof(debug_key));
+
+    fprintf(f, "{\n");
+    fprintf(f, "  \"menu_pad_hotkey\": \"%s\",\n", menu_pad);
+    fprintf(f, "  \"debug_pad_hotkey\": \"%s\",\n", debug_pad);
+    fprintf(f, "  \"menu_key_hotkey\": \"%s\",\n", menu_key);
+    fprintf(f, "  \"debug_key_hotkey\": \"%s\"\n", debug_key);
+    fprintf(f, "}\n");
+    fclose(f);
+}
+
+static void SoeLoadInputConfig(void)
+{
+    SoeResetInputHotkeysToDefault();
+
+    const char *path = GetInputConfigFilePath();
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        SoeSaveInputConfig();
+        return;
+    }
+
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *q1 = strchr(line, '"');
+        if (!q1) continue;
+        char *q2 = strchr(q1 + 1, '"');
+        if (!q2) continue;
+        *q2 = '\0';
+        char *colon = strchr(q2 + 1, ':');
+        if (!colon) continue;
+        char *v1 = strchr(colon + 1, '"');
+        if (!v1) continue;
+        char *v2 = strchr(v1 + 1, '"');
+        if (!v2) continue;
+        *v2 = '\0';
+
+        const char *key = q1 + 1;
+        const char *val = v1 + 1;
+        if (strcmp(key, "menu_pad_hotkey") == 0) {
+            uint32_t m = SOE_PAD_BIT_LT;
+            if (ParsePadHotkeyString(val, &m)) s_menu_pad_hotkey = m;
+        } else if (strcmp(key, "debug_pad_hotkey") == 0) {
+            uint32_t m = SOE_PAD_BIT_RT;
+            if (ParsePadHotkeyString(val, &m)) s_debug_pad_hotkey = m;
+        } else if (strcmp(key, "menu_key_hotkey") == 0) {
+            SoeKeyHotkeyMode mode = SOE_KEY_MODE_DEFAULT;
+            SDL_Scancode sc = SDL_SCANCODE_F1;
+            if (ParseKeyHotkeyString(false, val, &mode, &sc)) {
+                s_menu_key_mode = mode;
+                s_menu_key_sc = sc;
+            }
+        } else if (strcmp(key, "debug_key_hotkey") == 0) {
+            SoeKeyHotkeyMode mode = SOE_KEY_MODE_DEFAULT;
+            SDL_Scancode sc = SDL_SCANCODE_F2;
+            if (ParseKeyHotkeyString(true, val, &mode, &sc)) {
+                s_debug_key_mode = mode;
+                s_debug_key_sc = sc;
+            }
+        }
     }
     fclose(f);
 }
@@ -7671,6 +8378,11 @@ static int GetAvVisibleRows(void)
 
 static void GetTabRowLayout(SoeMenuTab tab, int *out_start_y, int *out_row_h)
 {
+    if (tab == TAB_INPUT_OPTIONS) {
+        *out_start_y = s_menu_full_font ? 47 : 46;
+        *out_row_h = s_menu_full_font ? 13 : 11;
+        return;
+    }
     if (s_menu_full_font) {
         if (tab == TAB_FIXES) {
             *out_start_y = 60;
@@ -8320,7 +9032,7 @@ int SoeLoadStateSlot(int slot)
 static void SoeSetMenuToast(const char *msg)
 {
     if (!msg) return;
-    snprintf(s_menu_toast, sizeof(s_menu_toast), "%s", msg);
+    snprintf(s_menu_toast, sizeof(s_menu_toast), "%.63s", msg);
     s_menu_toast_timer = 150; /* ~2.5 seconds @ 60 FPS */
 }
 
@@ -8391,6 +9103,8 @@ static void SoeResetAllToDefault(void)
     SoeApplyDefaultBloomSettings();
     SoeSaveBloomConfig();
     SoeSaveDebugConfig();
+    SoeResetInputHotkeysToDefault();
+    SoeSaveInputConfig();
     g_config_dirty = true;
     SoeSetMenuToast(">> All settings restored to default! <<");
 }
@@ -8403,6 +9117,7 @@ static void SoeSaveAllConfigsAndExitToLauncher(void)
     SoeSaveDialogConfig();
     SoeSaveMapPillarboxConfig();
     SoeSaveDebugConfig();
+    SoeSaveInputConfig();
     g_config_dirty = true;
     snesrecomp_restore_desktop_mode_for_exit();
 #ifdef _WIN32
@@ -8421,6 +9136,7 @@ static void SoeSaveAllConfigsAndExit(void)
     SoeSaveDialogConfig();
     SoeSaveMapPillarboxConfig();
     SoeSaveDebugConfig();
+    SoeSaveInputConfig();
     g_config_dirty = true;
     snesrecomp_desktop_set_widescreen(g_config.widescreen ? 1 : 0);
 
@@ -8428,6 +9144,90 @@ static void SoeSaveAllConfigsAndExit(void)
     memset(&ev, 0, sizeof(ev));
     ev.type = SDL_QUIT;
     SDL_PushEvent(&ev);
+}
+
+static bool MenuAndDebugKeysOverlap(void)
+{
+    if (s_menu_key_mode == SOE_KEY_MODE_NONE || s_debug_key_mode == SOE_KEY_MODE_NONE) {
+        return false;
+    }
+    if (s_menu_key_mode == SOE_KEY_MODE_DEFAULT && s_debug_key_mode == SOE_KEY_MODE_DEFAULT) {
+        return false;
+    }
+    if (s_menu_key_mode == SOE_KEY_MODE_CUSTOM && IsDebugKeyScancode(s_menu_key_sc)) {
+        return true;
+    }
+    if (s_debug_key_mode == SOE_KEY_MODE_CUSTOM && IsMenuKeyScancode(s_debug_key_sc)) {
+        return true;
+    }
+    return false;
+}
+
+static bool IsInputHotkeyRow(int row)
+{
+    return row == INPUT_OPT_HOTKEY_MENU_PAD ||
+           row == INPUT_OPT_HOTKEY_DEBUG_PAD ||
+           row == INPUT_OPT_HOTKEY_MENU_KEY ||
+           row == INPUT_OPT_HOTKEY_DEBUG_KEY;
+}
+
+static void BeginHotkeyCapture(int row)
+{
+    if (row == INPUT_OPT_HOTKEY_MENU_PAD) s_hotkey_capture = HOTKEY_CAPTURE_MENU_PAD;
+    else if (row == INPUT_OPT_HOTKEY_DEBUG_PAD) s_hotkey_capture = HOTKEY_CAPTURE_DEBUG_PAD;
+    else if (row == INPUT_OPT_HOTKEY_MENU_KEY) s_hotkey_capture = HOTKEY_CAPTURE_MENU_KEY;
+    else if (row == INPUT_OPT_HOTKEY_DEBUG_KEY) s_hotkey_capture = HOTKEY_CAPTURE_DEBUG_KEY;
+    else return;
+
+    s_capture_wait_release = true;
+    s_capture_combo_mask = 0u;
+    s_capture_combo_start_ms = 0u;
+    s_capture_open_ms = (uint64_t)SDL_GetTicks();
+    s_capture_deadline_ms = s_capture_open_ms + 4500u;
+}
+
+static void CyclePadHotkey(uint32_t *target, int direction)
+{
+    int count = (int)(sizeof(kPadHotkeyPresets) / sizeof(kPadHotkeyPresets[0]));
+    int idx = -1;
+    for (int i = 0; i < count; i++) {
+        if (kPadHotkeyPresets[i].mask == *target) {
+            idx = i;
+            break;
+        }
+    }
+    int next = (idx < 0) ? ((direction >= 0) ? 0 : count - 1)
+                         : ((idx + direction + count) % count);
+    *target = kPadHotkeyPresets[next].mask;
+    s_pad_wait_release_mask |= *target;
+    SoeSaveInputConfig();
+    if (*target != 0u && s_menu_pad_hotkey == s_debug_pad_hotkey) {
+        SoeSetMenuToast("Note: Same pad hotkey as other!");
+    }
+}
+
+static void CycleKeyHotkey(bool is_debug, SoeKeyHotkeyMode *mode, SDL_Scancode *sc, int direction)
+{
+    const SoeKeyPreset *presets = is_debug ? kDebugKeyPresets : kMenuKeyPresets;
+    int count = (int)(is_debug ? (sizeof(kDebugKeyPresets) / sizeof(kDebugKeyPresets[0]))
+                               : (sizeof(kMenuKeyPresets) / sizeof(kMenuKeyPresets[0])));
+    int idx = -1;
+    for (int i = 0; i < count; i++) {
+        if (presets[i].mode == *mode &&
+            (*mode != SOE_KEY_MODE_CUSTOM || presets[i].sc == *sc)) {
+            idx = i;
+            break;
+        }
+    }
+    int next = (idx < 0) ? ((direction >= 0) ? 0 : count - 1)
+                         : ((idx + direction + count) % count);
+    *mode = presets[next].mode;
+    *sc = presets[next].sc;
+    s_key_wait_release = true;
+    SoeSaveInputConfig();
+    if (MenuAndDebugKeysOverlap()) {
+        SoeSetMenuToast("Note: Same key hotkey as other!");
+    }
 }
 
 static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
@@ -8778,13 +9578,28 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             if (cur > 100) cur = 0;
             if (cur < 0) cur = 100;
             g_config.volume = (uint8)cur;
+            snesrecomp_apply_audio_settings(false);
             g_config_dirty = true;
             break;
         }
         case INPUT_OPT_CONTROLLER:
         case INPUT_OPT_KEYBINDS:
-        case INPUT_OPT_HOTKEY_MENU:
-        case INPUT_OPT_HOTKEY_DEBUG:
+            break;
+        case INPUT_OPT_HOTKEY_MENU_PAD:
+            CyclePadHotkey(&s_menu_pad_hotkey, direction);
+            break;
+        case INPUT_OPT_HOTKEY_DEBUG_PAD:
+            CyclePadHotkey(&s_debug_pad_hotkey, direction);
+            break;
+        case INPUT_OPT_HOTKEY_MENU_KEY:
+            CycleKeyHotkey(false, &s_menu_key_mode, &s_menu_key_sc, direction);
+            break;
+        case INPUT_OPT_HOTKEY_DEBUG_KEY:
+            CycleKeyHotkey(true, &s_debug_key_mode, &s_debug_key_sc, direction);
+            break;
+        case INPUT_OPT_RESET:
+            s_reset_confirm = RESET_CONFIRM_INPUT;
+            s_reset_confirm_choice = 1;
             break;
         }
         break;
@@ -9043,6 +9858,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
     /* Keyboard events */
     if (event->type == SDL_EVENT_KEY_DOWN) {
         SDL_Keycode sym = SNESRECOMP_SDL_EVENT_KEY(*event);
+        SDL_Scancode sc = snesrecomp_sdl_scancode_from_key(sym);
 
         /* Alt+Enter: Toggle Fullscreen / Windowed from anywhere */
         if ((sym == SDLK_RETURN || sym == SDLK_KP_ENTER) &&
@@ -9056,8 +9872,66 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
             return false;
         }
 
-        /* F1 or Esc key */
-        if (sym == SDLK_F1 || sym == SDLK_ESCAPE) {
+        /* Active hotkey capture modal intercepts all keyboard input first */
+        if (s_hotkey_capture != HOTKEY_CAPTURE_NONE) {
+            if (sym == SDLK_ESCAPE) {
+                s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+                SoeSetMenuToast("Bind cancelled");
+                SoePlayUiSfx(2);
+                return false;
+            }
+            if (s_hotkey_capture == HOTKEY_CAPTURE_MENU_KEY ||
+                s_hotkey_capture == HOTKEY_CAPTURE_DEBUG_KEY) {
+                bool is_mod = (sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL ||
+                               sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ||
+                               sc == SDL_SCANCODE_LALT || sc == SDL_SCANCODE_RALT ||
+                               sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI);
+                if (!is_mod && !event->key.repeat &&
+                    sc != SDL_SCANCODE_UNKNOWN &&
+                    ((uint64_t)SDL_GetTicks() - s_capture_open_ms >= 60u)) {
+                    if (sc == SDL_SCANCODE_UP || sc == SDL_SCANCODE_DOWN ||
+                        sc == SDL_SCANCODE_LEFT || sc == SDL_SCANCODE_RIGHT ||
+                        sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                        SoeSetMenuToast("Reserved for menu navigation");
+                        SoePlayUiSfx(2);
+                        return false;
+                    }
+                    bool is_dbg = (s_hotkey_capture == HOTKEY_CAPTURE_DEBUG_KEY);
+                    if (is_dbg) {
+                        s_debug_key_mode = SOE_KEY_MODE_CUSTOM;
+                        s_debug_key_sc = sc;
+                    } else {
+                        s_menu_key_mode = SOE_KEY_MODE_CUSTOM;
+                        s_menu_key_sc = sc;
+                    }
+                    s_key_wait_release = true;
+                    s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+                    SoeSaveInputConfig();
+                    char kn[32], msg[64];
+                    FormatKeyHotkeyLabel(is_dbg, SOE_KEY_MODE_CUSTOM, sc, false, kn, sizeof(kn));
+                    if (MenuAndDebugKeysOverlap()) {
+                        snprintf(msg, sizeof(msg), "Bound %s (overlap!)", kn);
+                    } else {
+                        snprintf(msg, sizeof(msg), ">> Bound to %s <<", kn);
+                    }
+                    SoeSetMenuToast(msg);
+                    SoePlayUiSfx(1);
+                }
+                return false;
+            }
+            if (sym == SDLK_BACKSPACE || sym == SDLK_z) {
+                s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+                SoeSetMenuToast("Bind cancelled");
+                SoePlayUiSfx(2);
+            }
+            return false;
+        }
+
+        bool is_menu_key = IsMenuKeyScancode(sc);
+        bool is_debug_key = IsDebugKeyScancode(sc);
+
+        /* Esc key always closes open dialogs/menus, and opens Menu when F1/Esc mode is active */
+        if (sym == SDLK_ESCAPE) {
             if (s_give_all_confirm_open) {
                 s_give_all_confirm_open = false;
                 return false;
@@ -9066,21 +9940,56 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 s_map_picker_open = false;
                 return false;
             }
-            if (sym == SDLK_ESCAPE && s_debug_overlay && s_warp_win_open) {
+            if (s_reset_confirm != RESET_CONFIRM_NONE) {
+                s_reset_confirm = RESET_CONFIRM_NONE;
+                SoePlayUiSfx(2);
+                return false;
+            }
+            if (s_debug_overlay && s_warp_win_open) {
                 s_warp_win_open = false;
                 SoePlayUiSfx(2);
                 return false;
             }
-            if (!event->key.repeat) {
+            if (s_debug_overlay) {
+                if (!event->key.repeat) {
+                    s_debug_overlay = false;
+                    s_jukebox_open = false;
+                    s_key_trade_open = false;
+                    s_warp_win_open = false;
+                    s_give_all_confirm_open = false;
+                    SoePlayUiSfx(2);
+                }
+                return false;
+            }
+            if (s_menu_open || is_menu_key) {
+                if (!event->key.repeat && !s_key_wait_release) {
+                    s_pending_toggle_event = true;
+                }
+                return false;
+            }
+        }
+
+        /* Configured Menu keyboard hotkey */
+        if (is_menu_key) {
+            if (s_give_all_confirm_open) {
+                s_give_all_confirm_open = false;
+                return false;
+            }
+            if (s_map_picker_open) {
+                s_map_picker_open = false;
+                return false;
+            }
+            if (!event->key.repeat && !s_key_wait_release) {
                 s_pending_toggle_event = true;
             }
             return false; /* Consume event: prevents host hotkeys / pause / exit */
         }
 
-        /* F2 or Grave/Tilde: Toggle Debug Menu */
-        if (sym == SDLK_F2 || sym == SDLK_GRAVE) {
-            if (!event->key.repeat) {
+        /* Configured Debug keyboard hotkey */
+        if (is_debug_key) {
+            if (!event->key.repeat && !s_key_wait_release) {
                 s_debug_overlay = !s_debug_overlay;
+                SoePlayUiSfx(s_debug_overlay ? 1 : 2);
                 if (s_debug_overlay) {
                     s_menu_open = false;
                     s_map_picker_open = false;
@@ -9150,8 +10059,16 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                         s_pending_act_event = true;
                     }
                     break;
-                case SDLK_y:
                 case SDLK_c:
+                    if (s_menu_open && s_active_tab == TAB_INPUT_OPTIONS &&
+                        s_reset_confirm == RESET_CONFIRM_NONE &&
+                        IsInputHotkeyRow(s_tab_selected_row[TAB_INPUT_OPTIONS])) {
+                        s_pending_bind_event = true;
+                    } else if (s_debug_overlay && s_jukebox_open) {
+                        ToggleJukeboxLockSong();
+                    }
+                    break;
+                case SDLK_y:
                 case SDLK_k:
                     if (s_debug_overlay && s_jukebox_open) {
                         ToggleJukeboxLockSong();
@@ -9177,7 +10094,10 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
         }
     } else if (event->type == SDL_EVENT_KEY_UP) {
         SDL_Keycode sym = SNESRECOMP_SDL_EVENT_KEY(*event);
-        if (sym == SDLK_F1 || sym == SDLK_ESCAPE || any_overlay_active ||
+        SDL_Scancode sc = snesrecomp_sdl_scancode_from_key(sym);
+        if (s_hotkey_capture != HOTKEY_CAPTURE_NONE ||
+            IsMenuKeyScancode(sc) || IsDebugKeyScancode(sc) ||
+            sym == SDLK_ESCAPE || any_overlay_active ||
             (PB_EDIT_ACTIVE && s_map_picker_open)) {
             return false;
         }
@@ -9204,6 +10124,12 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
 
     /* Mouse click events */
     if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN && event->button.button == SDL_BUTTON_LEFT) {
+        if (s_hotkey_capture != HOTKEY_CAPTURE_NONE) {
+            s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+            SoeSetMenuToast("Bind cancelled");
+            SoePlayUiSfx(2);
+            return false;
+        }
         int fx = -1, fy = -1;
         WindowToFrameCoords((float)event->button.x, (float)event->button.y, &fx, &fy);
         int frame_w = snesrecomp_desktop_frame_width();
@@ -9447,6 +10373,11 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                                 SoeSaveBloomConfig();
                                 SoeSetMenuToast(">> Bloom settings restored to default! <<");
                                 break;
+                            case RESET_CONFIRM_INPUT:
+                                SoeResetInputHotkeysToDefault();
+                                SoeSaveInputConfig();
+                                SoeSetMenuToast(">> Hotkeys restored to default! <<");
+                                break;
                             case RESET_CONFIRM_EXIT_LAUNCHER:
                                 SoeSaveAllConfigsAndExitToLauncher();
                                 break;
@@ -9566,11 +10497,16 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     return false;
                 }
             } else {
-                /* Check if top-left handle tab was clicked */
-                if (fx <= 86 && fy >= 6 && fy <= 24) {
-                    s_menu_open = true;
-                    SoePlayUiSfx(1);
-                    return false;
+                /* Check if top-left startup hint tab was clicked */
+                if (s_frame_counter < 660) {
+                    int l_w = 86, r_w = 104;
+                    GetStartupHintTabsLayout(NULL, 0, NULL, 0, &l_w, &r_w);
+                    int l_off = (s_frame_counter >= 600) ? -((int)(s_frame_counter - 600) * l_w) / 60 : 0;
+                    if (fx >= l_off && fx <= l_off + l_w && fy >= 6 && fy <= 24) {
+                        s_menu_open = true;
+                        SoePlayUiSfx(1);
+                        return false;
+                    }
                 }
             }
         }
@@ -9579,7 +10515,8 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
             s_sb_dragging = false;
             return false;
         }
-    } else if (event->type == SDL_EVENT_MOUSE_WHEEL && s_menu_open && s_reset_confirm == RESET_CONFIRM_NONE) {
+    } else if (event->type == SDL_EVENT_MOUSE_WHEEL && s_menu_open &&
+               s_reset_confirm == RESET_CONFIRM_NONE && s_hotkey_capture == HOTKEY_CAPTURE_NONE) {
         int delta = (event->wheel.y > 0) ? -1 : ((event->wheel.y < 0) ? 1 : 0);
         if (delta != 0 && (s_active_tab == TAB_GAME_OPTIONS || s_active_tab == TAB_VIDEO_OPTIONS)) {
             int drawer_w = (int)GetMenuWidth();
@@ -9601,7 +10538,8 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
             }
             return false;
         }
-    } else if (event->type == SDL_EVENT_MOUSE_MOTION && s_menu_open && g_window) {
+    } else if (event->type == SDL_EVENT_MOUSE_MOTION && s_menu_open &&
+               s_hotkey_capture == HOTKEY_CAPTURE_NONE && g_window) {
         int win_w = 0, win_h = 0;
         SDL_GetWindowSize(g_window, &win_w, &win_h);
         if (win_w > 0 && win_h > 0) {
@@ -9663,23 +10601,43 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
     return true;
 }
 
+static bool IsDebugKeyDown(const bool *ks, int num_keys)
+{
+    if (!ks || num_keys <= 0) return false;
+    if (s_debug_key_mode == SOE_KEY_MODE_DEFAULT) {
+        return (SDL_SCANCODE_F2 < num_keys && ks[SDL_SCANCODE_F2]) ||
+               (SDL_SCANCODE_GRAVE < num_keys && ks[SDL_SCANCODE_GRAVE]);
+    }
+    if (s_debug_key_mode == SOE_KEY_MODE_CUSTOM &&
+        s_debug_key_sc != SDL_SCANCODE_UNKNOWN &&
+        (int)s_debug_key_sc < num_keys) {
+        return ks[s_debug_key_sc];
+    }
+    return false;
+}
+
 /*
  * Direct per-frame keyboard & gamepad polling for the Slide Menu and Debug Menu:
- * - Toggles the Slide Menu via F1, Esc, or unused controller buttons:
- *     * Share button (SDL_GAMEPAD_BUTTON_MISC1)
- *     * L2 / R2 Analog Triggers (SDL_GAMEPAD_AXIS_LEFT_TRIGGER / RIGHT_TRIGGER)
- *     * (Explicitly NEVER uses SDL_GAMEPAD_BUTTON_GUIDE, the Xbox light-up button)
+ * - Toggles the Slide Menu & Debug Menu using customizable gamepad & keyboard
+ *   hotkeys (default LT / F1 / Esc and Hold RT / F2 / `), persisted in
+ *   Configs/input_config.json.
+ *   (Explicitly NEVER uses SDL_GAMEPAD_BUTTON_GUIDE, the Xbox light-up button.)
+ * - Automatically reassigns controller tab / fast-step buttons from LB/RB to
+ *   LT/RT whenever LB or RB is used as a Menu/Debug hotkey.
  * - Routes controller D-Pad, Left Stick, and A/B buttons to the Slide Menu when
- *   s_menu_open is true, or to the Debug Menu when s_debug_overlay is true!
+ *   s_menu_open is true, or to the Debug Menu when s_debug_overlay is true.
  */
 static void PollMenuKeyboardDirect(void)
 {
     int num_keys = 0;
     const bool *ks = SDL_GetKeyboardState(&num_keys);
 
-    bool key_toggle = (ks && num_keys > 0) &&
-                      ((SDL_SCANCODE_F1 < num_keys && ks[SDL_SCANCODE_F1]) ||
-                       (SDL_SCANCODE_ESCAPE < num_keys && ks[SDL_SCANCODE_ESCAPE]));
+    bool key_toggle = IsMenuKeyDown(ks, num_keys);
+    bool key_debug_down = IsDebugKeyDown(ks, num_keys);
+    if (s_key_wait_release && !key_toggle && !key_debug_down) {
+        s_key_wait_release = false;
+    }
+
     bool pad_menu_toggle = false;
     bool pad_debug_toggle = false;
     bool pad_up = false;
@@ -9689,10 +10647,29 @@ static void PollMenuKeyboardDirect(void)
     bool pad_act = false;
     bool pad_cancel = false;
     bool pad_keep_song = false;
+    bool pad_bind = false;
     bool pad_fast_prev = false;
     bool pad_fast_next = false;
 
+    SoePadPagerMode pager_mode = GetActivePadPagerMode();
+
 #if SNESRECOMP_SDL3
+    uint32_t all_pad_held = ReadAllGamepadsMask();
+    if (s_pad_wait_release_mask != 0u && (all_pad_held & s_pad_wait_release_mask) == 0u) {
+        s_pad_wait_release_mask = 0u;
+    }
+
+    if (s_menu_pad_hotkey != 0u &&
+        (s_pad_wait_release_mask & s_menu_pad_hotkey) == 0u &&
+        PadHotkeyMatchedAnyPad(s_menu_pad_hotkey)) {
+        pad_menu_toggle = true;
+    }
+    if (s_debug_pad_hotkey != 0u &&
+        (s_pad_wait_release_mask & s_debug_pad_hotkey) == 0u &&
+        PadHotkeyMatchedAnyPad(s_debug_pad_hotkey)) {
+        pad_debug_toggle = true;
+    }
+
     int num_pads = 0;
     SDL_JoystickID *pad_ids = SDL_GetGamepads(&num_pads);
     if (pad_ids) {
@@ -9700,32 +10677,26 @@ static void PollMenuKeyboardDirect(void)
             SDL_Gamepad *gp = SDL_GetGamepadFromID(pad_ids[i]);
             if (!gp) continue;
 
-            /* LT (Left Trigger), Share: Toggles the Slide Menu */
-            if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_MISC1) ||
-                SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000) {
-                pad_menu_toggle = true;
-            }
-
-            /* RT (Right Trigger), R3: Toggles the Debug Menu */
-            if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_STICK) ||
-                SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) {
-                pad_debug_toggle = true;
-            }
-
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_UP))    pad_up = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_DOWN))  pad_dn = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_LEFT))  pad_lf = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) pad_rt = true;
 
-            /* Controller A (South) triggers Action; B (East) dismisses Debug Menu; Y/X toggles Keep Song in Jukebox */
+            /* Controller A (South) triggers Action; B (East) dismisses Menu/Debug; Y/X toggles Keep Song in Jukebox; Y (North) starts Bind in Input tab */
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_SOUTH)) pad_act = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_EAST))  pad_cancel = true;
+            if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_NORTH)) pad_bind = true;
             if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_NORTH) ||
                 SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_WEST))  pad_keep_song = true;
 
-            /* LB / RB for fast stepping (-10 / +10) */
-            if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))  pad_fast_prev = true;
-            if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) pad_fast_next = true;
+            /* Tab switch / fast-step pair: LB/RB (or LT/RT when LB/RB is bound as a hotkey) */
+            if (pager_mode == SOE_PAGER_LB_RB) {
+                if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))  pad_fast_prev = true;
+                if (SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) pad_fast_next = true;
+            } else if (pager_mode == SOE_PAGER_LT_RT) {
+                if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000)  pad_fast_prev = true;
+                if (SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000) pad_fast_next = true;
+            }
 
             Sint16 ay = SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY);
             Sint16 ax = SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX);
@@ -9776,10 +10747,88 @@ static void PollMenuKeyboardDirect(void)
     }
 #endif
 
-    bool menu_toggle_down = key_toggle || pad_menu_toggle || s_pending_toggle_event;
+    static bool s_prev_pad_cancel = false;
+    static bool s_prev_pad_bind = false;
+
+    /* Handle interactive hotkey capture modal before any toggles or navigation */
+    if (s_hotkey_capture != HOTKEY_CAPTURE_NONE) {
+        uint64_t now_ms = (uint64_t)SDL_GetTicks();
+        snesrecomp_desktop_set_guest_input_suppressed(true);
+
+        if (now_ms >= s_capture_deadline_ms) {
+            s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+            SoeSetMenuToast("Bind cancelled (timeout)");
+            SoePlayUiSfx(2);
+        } else if (s_hotkey_capture == HOTKEY_CAPTURE_MENU_PAD ||
+                   s_hotkey_capture == HOTKEY_CAPTURE_DEBUG_PAD) {
+#if SNESRECOMP_SDL3
+            if (s_capture_wait_release) {
+                if (all_pad_held == 0u) {
+                    s_capture_wait_release = false;
+                }
+            } else {
+                if (all_pad_held != 0u) {
+                    s_capture_combo_mask |= all_pad_held;
+                    if (s_capture_combo_start_ms == 0u) {
+                        s_capture_combo_start_ms = now_ms;
+                    }
+                }
+                if (s_capture_combo_mask != 0u &&
+                    (all_pad_held == 0u || (now_ms - s_capture_combo_start_ms >= 140u))) {
+                    bool is_dbg = (s_hotkey_capture == HOTKEY_CAPTURE_DEBUG_PAD);
+                    if (is_dbg) {
+                        s_debug_pad_hotkey = s_capture_combo_mask;
+                    } else {
+                        s_menu_pad_hotkey = s_capture_combo_mask;
+                    }
+                    s_pad_wait_release_mask = s_capture_combo_mask;
+                    SoeSaveInputConfig();
+                    char lbl[64], msg[96];
+                    FormatPadHotkeyLabel(s_capture_combo_mask, lbl, sizeof(lbl));
+                    if (s_menu_pad_hotkey == s_debug_pad_hotkey) {
+                        snprintf(msg, sizeof(msg), "Bound %s (same as other!)", lbl);
+                    } else {
+                        snprintf(msg, sizeof(msg), ">> Bound to %s <<", lbl);
+                    }
+                    SoeSetMenuToast(msg);
+                    SoePlayUiSfx(1);
+                    s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+                    s_capture_combo_mask = 0u;
+                }
+            }
+#else
+            s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+            SoeSetMenuToast("Pad capture requires SDL3");
+            SoePlayUiSfx(2);
+#endif
+        } else if (pad_cancel && !s_prev_pad_cancel) {
+            s_hotkey_capture = HOTKEY_CAPTURE_NONE;
+            SoeSetMenuToast("Bind cancelled");
+            SoePlayUiSfx(2);
+        }
+
+        s_pending_toggle_event = false;
+        s_pending_up_event = false;
+        s_pending_down_event = false;
+        s_pending_left_event = false;
+        s_pending_right_event = false;
+        s_pending_act_event = false;
+        s_pending_cancel_event = false;
+        s_pending_fast_prev = false;
+        s_pending_fast_next = false;
+        s_pending_bind_event = false;
+        s_prev_toggle = true;
+        s_prev_pad_debug = true;
+        s_prev_pad_cancel = pad_cancel;
+        s_prev_pad_bind = pad_bind;
+        s_prev_act = pad_act;
+        return;
+    }
+
+    bool menu_toggle_down = (!s_key_wait_release && key_toggle) || pad_menu_toggle || s_pending_toggle_event;
     s_pending_toggle_event = false;
 
-    /* LT / F1 / Esc toggles the Slide Menu */
+    /* Configured Menu hotkey toggles the Slide Menu */
     if (menu_toggle_down && !s_prev_toggle) {
         s_menu_open = !s_menu_open;
         SoePlayUiSfx(s_menu_open ? 1 : 2);
@@ -9794,7 +10843,7 @@ static void PollMenuKeyboardDirect(void)
     }
     s_prev_toggle = menu_toggle_down;
 
-    /* RT toggles the Debug Menu (hold 3s to open, tap to close) */
+    /* Configured Debug gamepad hotkey toggles the Debug Menu (hold 2s to open, tap to close) */
     {
         static uint64_t s_rt_hold_start_ms = 0;
         static bool s_rt_hold_triggered = false;
@@ -9834,8 +10883,6 @@ static void PollMenuKeyboardDirect(void)
     bool any_overlay_active = s_menu_open || s_debug_overlay;
     snesrecomp_desktop_set_guest_input_suppressed(any_overlay_active);
 
-    static bool s_prev_pad_cancel = false;
-
     if (!any_overlay_active) {
         s_pending_up_event = false;
         s_pending_down_event = false;
@@ -9845,6 +10892,7 @@ static void PollMenuKeyboardDirect(void)
         s_pending_cancel_event = false;
         s_pending_fast_prev = false;
         s_pending_fast_next = false;
+        s_pending_bind_event = false;
         s_prev_up = false;
         s_prev_down = false;
         s_prev_left = false;
@@ -9853,6 +10901,7 @@ static void PollMenuKeyboardDirect(void)
         s_prev_key_rt = false;
         s_prev_act = false;
         s_prev_pad_cancel = pad_cancel;
+        s_prev_pad_bind = pad_bind;
         s_prev_fast_prev = false;
         s_prev_fast_next = false;
         return;
@@ -9895,6 +10944,7 @@ static void PollMenuKeyboardDirect(void)
                           ((ks && num_keys > 0) &&
                            ((SDL_SCANCODE_RIGHTBRACKET < num_keys && ks[SDL_SCANCODE_RIGHTBRACKET]) ||
                             (SDL_SCANCODE_PAGEDOWN < num_keys && ks[SDL_SCANCODE_PAGEDOWN])));
+    bool bind_down = pad_bind || s_pending_bind_event;
 
     s_pending_up_event = false;
     s_pending_down_event = false;
@@ -9904,6 +10954,7 @@ static void PollMenuKeyboardDirect(void)
     s_pending_cancel_event = false;
     s_pending_fast_prev = false;
     s_pending_fast_next = false;
+    s_pending_bind_event = false;
 
     if (s_menu_open) {
         /* Route controller & keyboard navigation to the Tabbed Slide-Out Menu */
@@ -9938,6 +10989,11 @@ static void PollMenuKeyboardDirect(void)
                             SoeSaveBloomConfig();
                             SoeSetMenuToast(">> Bloom settings restored to default! <<");
                             break;
+                        case RESET_CONFIRM_INPUT:
+                            SoeResetInputHotkeysToDefault();
+                            SoeSaveInputConfig();
+                            SoeSetMenuToast(">> Hotkeys restored to default! <<");
+                            break;
                         case RESET_CONFIRM_EXIT_LAUNCHER:
                             SoeSaveAllConfigsAndExitToLauncher();
                             break;
@@ -9954,12 +11010,16 @@ static void PollMenuKeyboardDirect(void)
             /* B (East) / Z / Backspace closes the Settings slide-out menu */
             s_menu_open = false;
             SoePlayUiSfx(2);
+        } else if (bind_down && !s_prev_pad_bind &&
+                   s_active_tab == TAB_INPUT_OPTIONS && IsInputHotkeyRow(cur_row)) {
+            SoePlayUiSfx(1);
+            BeginHotkeyCapture(cur_row);
         } else if (fast_prev_down && !s_prev_fast_prev) {
-            /* LB / [: Previous Tab */
+            /* Pager / [: Previous Tab */
             s_active_tab = (SoeMenuTab)(((int)s_active_tab - 1 + TAB_COUNT) % TAB_COUNT);
             SoePlayUiSfx(0);
         } else if (fast_next_down && !s_prev_fast_next) {
-            /* RB / ]: Next Tab */
+            /* Pager / ]: Next Tab */
             s_active_tab = (SoeMenuTab)(((int)s_active_tab + 1) % TAB_COUNT);
             SoePlayUiSfx(0);
         } else if (up_down && !s_prev_up) {
@@ -10110,6 +11170,7 @@ static void PollMenuKeyboardDirect(void)
     s_prev_key_rt = key_rt;
     s_prev_act = act_down;
     s_prev_pad_cancel = cancel_down;
+    s_prev_pad_bind = bind_down;
     s_prev_fast_prev = fast_prev_down;
     s_prev_fast_next = fast_next_down;
 }
@@ -10530,6 +11591,7 @@ void SoeSlideMenuInit(void)
     s_fix_dog_leveling = true;
     s_fix_softlocks = true;
     SoeLoadDebugConfig();
+    SoeLoadInputConfig();
     SoeCustomMusicInit();
 
     if (getenv("SOE_OPEN_MENU")) {
@@ -13014,7 +14076,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         int title_y = s_menu_full_font ? 3 : 5;
         DrawSmallText(pixels, stride, frame_h, drawer_x + 10, title_y, "SETTINGS", 0xFFFFFFFF);
         {
-            const char *tab_hint = "LB/RB: Tab";
+            char tab_hint[32];
+            snprintf(tab_hint, sizeof(tab_hint), "%s: Tab", GetActivePadPagerLabel());
             int hint_w = MeasureSmallText(tab_hint);
             DrawSmallText(pixels, stride, frame_h, drawer_x + drawer_w - hint_w - 10, title_y, tab_hint, tc.subtext_col);
         }
@@ -13748,15 +14811,27 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             }
         }
         else if (s_active_tab == TAB_INPUT_OPTIONS) {
-            /* Tab 2: Input Options */
+            /* Tab 6: Input Options & Hotkeys */
+            char m_pad_lbl[32], d_pad_lbl[32], m_key_lbl[32], d_key_lbl[32];
+            char m_key_short[32], d_key_short[32];
+            FormatPadHotkeyLabel(s_menu_pad_hotkey, m_pad_lbl, sizeof(m_pad_lbl));
+            FormatPadHotkeyLabel(s_debug_pad_hotkey, d_pad_lbl, sizeof(d_pad_lbl));
+            FormatKeyHotkeyLabel(false, s_menu_key_mode, s_menu_key_sc, false, m_key_lbl, sizeof(m_key_lbl));
+            FormatKeyHotkeyLabel(true, s_debug_key_mode, s_debug_key_sc, false, d_key_lbl, sizeof(d_key_lbl));
+            FormatKeyHotkeyLabel(false, s_menu_key_mode, s_menu_key_sc, true, m_key_short, sizeof(m_key_short));
+            FormatKeyHotkeyLabel(true, s_debug_key_mode, s_debug_key_sc, true, d_key_short, sizeof(d_key_short));
+
             for (int i = 0; i < INPUT_OPT_COUNT; i++) {
                 int row_y = start_y + i * row_h;
                 bool is_sel = (i == sel_row);
+                int box_y = row_y - 1;
+                int box_h = s_draw_full_font ? 12 : 10;
+                int text_y = s_draw_full_font ? (row_y + 1) : row_y;
 
                 if (is_sel) {
                     DrawThemedHighlightRect(pixels, stride, frame_h,
-                                            content_x, row_y - 1, content_w, 14, &tc, true);
-                    DrawSmallText(pixels, stride, frame_h, content_x + 2, row_y + 2, ">", 0xFFFFFFFF);
+                                            content_x, box_y, content_w, box_h, &tc, true);
+                    DrawSmallText(pixels, stride, frame_h, content_x + 2, text_y, ">", 0xFFFFFFFF);
                 }
 
                 char label_buf[64];
@@ -13772,48 +14847,124 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     break;
                 case INPUT_OPT_CONTROLLER:
                     snprintf(label_buf, sizeof(label_buf), "Primary Gamepad Slot");
-                    snprintf(val_buf, sizeof(val_buf), "Player 1 (Auto-detected)");
+                    GetPrimaryGamepadDisplay(val_buf, sizeof(val_buf));
                     break;
                 case INPUT_OPT_KEYBINDS:
                     snprintf(label_buf, sizeof(label_buf), "Custom Keybinds File");
-                    snprintf(val_buf, sizeof(val_buf), "keybinds.ini (Loaded)");
+                    snprintf(val_buf, sizeof(val_buf), "%s",
+                             IsKeybindsIniPresent() ? "keybinds.ini (Loaded)" : "keybinds.ini (Default)");
                     break;
-                case INPUT_OPT_HOTKEY_MENU:
-                    snprintf(label_buf, sizeof(label_buf), "Slide Menu Toggle Hotkey");
-                    snprintf(val_buf, sizeof(val_buf), "LT / Esc / F1");
+                case INPUT_OPT_HOTKEY_MENU_PAD:
+                    snprintf(label_buf, sizeof(label_buf), "Menu Hotkey (Pad)");
+                    snprintf(val_buf, sizeof(val_buf), "< %s >", m_pad_lbl);
                     break;
-                case INPUT_OPT_HOTKEY_DEBUG:
-                    snprintf(label_buf, sizeof(label_buf), "Debug Overlay Hotkey");
-                    snprintf(val_buf, sizeof(val_buf), "RT / F2");
+                case INPUT_OPT_HOTKEY_DEBUG_PAD:
+                    snprintf(label_buf, sizeof(label_buf), "Debug Hotkey (Pad)");
+                    snprintf(val_buf, sizeof(val_buf), "< %s >", d_pad_lbl);
+                    break;
+                case INPUT_OPT_HOTKEY_MENU_KEY:
+                    snprintf(label_buf, sizeof(label_buf), "Menu Hotkey (Key)");
+                    snprintf(val_buf, sizeof(val_buf), "< %s >", m_key_lbl);
+                    break;
+                case INPUT_OPT_HOTKEY_DEBUG_KEY:
+                    snprintf(label_buf, sizeof(label_buf), "Debug Hotkey (Key)");
+                    snprintf(val_buf, sizeof(val_buf), "< %s >", d_key_lbl);
+                    break;
+                case INPUT_OPT_RESET:
+                    snprintf(label_buf, sizeof(label_buf), "[ Reset Hotkeys to Default ]");
                     break;
                 }
 
-                DrawSmallText(pixels, stride, frame_h, content_x + 10, row_y + 2, label_buf, 0xFFFFFFFF);
-                if (val_buf[0]) {
-                    int vw = MeasureSmallText(val_buf);
-                    DrawSmallText(pixels, stride, frame_h, content_x + content_w - vw - 8, row_y + 2, val_buf,
-                                  is_sel ? 0xFFFFFFFF : tc.subtext_col);
+                if (i == INPUT_OPT_RESET) {
+                    int tw = MeasureSmallText(label_buf);
+                    int cx = content_x + (content_w - tw) / 2;
+                    DrawSmallText(pixels, stride, frame_h, cx, text_y, label_buf,
+                                  is_sel ? 0xFFFFB454u : 0xFFE89838u);
+                } else {
+                    DrawSmallText(pixels, stride, frame_h, content_x + 10, text_y, label_buf,
+                                  is_sel ? tc.sel_text_col : 0xFFFFFFFF);
+                    if (val_buf[0]) {
+                        int max_vw = content_w - 22 - MeasureSmallText(label_buf);
+                        if (max_vw < 40) max_vw = 40;
+                        if (MeasureSmallText(val_buf) > max_vw) {
+                            size_t vlen = strlen(val_buf);
+                            while (vlen > 4 && MeasureSmallText(val_buf) > max_vw - 6) {
+                                val_buf[--vlen] = '\0';
+                            }
+                            if (vlen + 2 < sizeof(val_buf)) strcat(val_buf, "..");
+                        }
+                        int vw = MeasureSmallText(val_buf);
+                        DrawSmallText(pixels, stride, frame_h, content_x + content_w - vw - 8, text_y, val_buf,
+                                      is_sel ? 0xFFFFFFFF : tc.subtext_col);
+                    }
                 }
             }
 
-            /* Live dynamic description of highlighted option */
+            /* Live dynamic description or toast */
             static const char *const kInputDescs[INPUT_OPT_COUNT] = {
                 "* Master audio output volume level (0% to 100%).",
-                "* Gamepad controller assigned to Player 1 input.",
-                "* Custom keybinds configuration file (keybinds.ini).",
-                "* Hotkey used to toggle this settings menu drawer.",
-                "* Hotkey used to toggle the floating debug tools overlay."
+                "* Active Player 1 controller (rebind L/R in Launcher).",
+                "* Custom keyboard layout file (keybinds.ini).",
+                "* A/Arrows: Cycle | Y/C: Press pad button to bind",
+                "* A/Arrows: Cycle | Y/C: Press pad button (Hold 2s)",
+                "* A/Arrows: Cycle | Y/C: Press keyboard key to bind",
+                "* A/Arrows: Cycle | Y/C: Press keyboard key to bind",
+                "* Restores Menu & Debug hotkeys to LT/RT & F1/F2."
             };
-            const char *desc = (sel_row >= 0 && sel_row < INPUT_OPT_COUNT) ? kInputDescs[sel_row] : "";
-            DrawSmallText(pixels, stride, frame_h, content_x + 10, start_y + INPUT_OPT_COUNT * row_h + 8,
-                          desc, tc.subtext_col);
+            int desc_y = start_y + INPUT_OPT_COUNT * row_h + (s_draw_full_font ? 2 : 5);
+            if (s_menu_toast_timer > 0) {
+                s_menu_toast_timer--;
+                int tw = MeasureSmallText(s_menu_toast);
+                DrawSmallText(pixels, stride, frame_h, content_x + (content_w - tw) / 2, desc_y,
+                              s_menu_toast, 0xFF90FFB8);
+            } else {
+                const char *desc = (sel_row >= 0 && sel_row < INPUT_OPT_COUNT) ? kInputDescs[sel_row] : "";
+                DrawSmallText(pixels, stride, frame_h, content_x + 10, desc_y, desc, tc.subtext_col);
+            }
 
-            /* Keybinds summary box */
-            int box_y = start_y + INPUT_OPT_COUNT * row_h + 23;
-            DrawThemedHighlightRect(pixels, stride, frame_h, content_x, box_y, content_w, 42, &tc, false);
-            DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 6, "Keys : Z:Run/Attack  X:Action/A  S:Menu/X  A:Select/Y", 0xFFFFFFFF);
-            DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 18, "Pad  : A:Talk/Action  B:Run/Attack  Y:Ring  X:Wind", tc.subtext_col);
-            DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 30, "Trigs: LT: Settings Menu    RT: Debug Tools Overlay", tc.subtext_col);
+            /* Dynamic hotkey & keybinds summary box */
+            char menu_pair[80], debug_pair[80];
+            if (s_menu_pad_hotkey != 0u && m_key_short[0]) {
+                snprintf(menu_pair, sizeof(menu_pair), "%s/%s", m_pad_lbl, m_key_short);
+            } else if (s_menu_pad_hotkey != 0u) {
+                snprintf(menu_pair, sizeof(menu_pair), "%s", m_pad_lbl);
+            } else if (m_key_short[0]) {
+                snprintf(menu_pair, sizeof(menu_pair), "%s", m_key_short);
+            } else {
+                snprintf(menu_pair, sizeof(menu_pair), "Click");
+            }
+            if (s_debug_pad_hotkey != 0u && d_key_short[0]) {
+                snprintf(debug_pair, sizeof(debug_pair), "%s/%s", d_pad_lbl, d_key_short);
+            } else if (s_debug_pad_hotkey != 0u) {
+                snprintf(debug_pair, sizeof(debug_pair), "%s", d_pad_lbl);
+            } else if (d_key_short[0]) {
+                snprintf(debug_pair, sizeof(debug_pair), "%s", d_key_short);
+            } else {
+                snprintf(debug_pair, sizeof(debug_pair), "Off");
+            }
+            const char *pager_str = GetActivePadPagerLabel();
+
+            if (s_draw_full_font) {
+                int box_y = 167;
+                char l1[192], l2[128];
+                snprintf(l1, sizeof(l1), "Hotkeys: Menu [%s]  Debug [%s]", menu_pair, debug_pair);
+                snprintf(l2, sizeof(l2), "Tabs: %s | Keys: Z/X/S/A (keybinds.ini)", pager_str);
+                DrawThemedHighlightRect(pixels, stride, frame_h, content_x, box_y, content_w, 30, &tc, false);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 3, l1, 0xFFFFFFFF);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 16, l2, tc.subtext_col);
+            } else {
+                int box_y = 152;
+                char l3[224];
+                snprintf(l3, sizeof(l3), "Hotkeys: Menu [%s]  Debug [%s]  Tab [%s]",
+                         menu_pair, debug_pair, pager_str);
+                DrawThemedHighlightRect(pixels, stride, frame_h, content_x, box_y, content_w, 42, &tc, false);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 6,
+                              "Keys : Z:Run/Attack  X:Action/A  S:Menu/X  A:Select/Y", 0xFFFFFFFF);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 18,
+                              "Pad  : A:Talk/Action  B:Run/Attack  Y:Ring  X:Wind", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 30,
+                              l3, tc.subtext_col);
+            }
         }
         else if (s_active_tab == TAB_HELP_README) {
             /* Tab 7: Help / ReadMe */
@@ -13821,13 +14972,30 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             int box_h = s_menu_full_font ? 149 : 152;
             DrawThemedHighlightRect(pixels, stride, frame_h, content_x, box_y, content_w, box_h, &tc, false);
 
+            char d_pad_lbl[32], d_key_lbl[32], dbg_combo[80];
+            FormatPadHotkeyLabel(s_debug_pad_hotkey, d_pad_lbl, sizeof(d_pad_lbl));
+            FormatKeyHotkeyLabel(true, s_debug_key_mode, s_debug_key_sc, false, d_key_lbl, sizeof(d_key_lbl));
+            if (s_debug_pad_hotkey != 0u && s_debug_key_mode != SOE_KEY_MODE_NONE) {
+                snprintf(dbg_combo, sizeof(dbg_combo), "%s / %s", d_pad_lbl, d_key_lbl);
+            } else if (s_debug_pad_hotkey != 0u) {
+                snprintf(dbg_combo, sizeof(dbg_combo), "%s", d_pad_lbl);
+            } else if (s_debug_key_mode != SOE_KEY_MODE_NONE) {
+                snprintf(dbg_combo, sizeof(dbg_combo), "%s", d_key_lbl);
+            } else {
+                snprintf(dbg_combo, sizeof(dbg_combo), "Unbound");
+            }
+            const char *pager_str = GetActivePadPagerLabel();
+
             if (s_menu_full_font) {
-                static const char *const kHelpLines[12] = {
+                char help_tabs[96], help_dbg[128];
+                snprintf(help_tabs, sizeof(help_tabs), "Tabs: %s or [ / ] or click tab bar", pager_str);
+                snprintf(help_dbg, sizeof(help_dbg), "Debug: %s for Warps & Stats", dbg_combo);
+                const char *kHelpLines[12] = {
                     "Secret of Evermore (Evertopia)",
                     "Move: D-Pad/Arrows | A: Toggle | B: Close",
-                    "Tabs: LB/RB or [ / ] or click tab bar",
+                    help_tabs,
                     "Visuals: CRT, Bloom & Glass UI themes",
-                    "Debug: RT / F2 / ` for Warps & Stats",
+                    help_dbg,
                     "Keys: Alt+Enter Fullscreen | Tab Turbo",
                     "States: F11 Browser | F12 Rewind",
                     "Launcher: --launcher or SkipLauncher=0",
@@ -13841,12 +15009,15 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 4 + li * 12, kHelpLines[li], lc);
                 }
             } else {
+                char help_tabs[96], help_dbg[128];
+                snprintf(help_tabs, sizeof(help_tabs), "Switch Tab: %s (or [ / ]), or click header", pager_str);
+                snprintf(help_dbg, sizeof(help_dbg), "Debug Menu: %s opens Warps, Forms, Stats", dbg_combo);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 4,  "Secret of Evermore PC Native Recompilation (Evertopia)", 0xFFFFFFFF);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 14, "----------------------------------------", tc.muted_col);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 24, "Navigation: D-Pad / Arrows; A toggles; B / Esc closes", tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 35, "Switch Tab: LB / RB (or [ / ]), or click header", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 35, help_tabs, tc.subtext_col);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 46, "Filters   : CRT scanlines, bloom glow & Glass UI", tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 57, "Debug Menu: RT / F2 / ` opens Warps, Forms, Stats", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 57, help_dbg, tc.subtext_col);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 68, "Host Keys : Alt+Enter Fullscreen | Tab Turbo", tc.subtext_col);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 79, "States    : F11 Save Browser | F12 Rewind", tc.subtext_col);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 90, "Launcher  : --launcher or SkipLauncher=0 opens UI", tc.subtext_col);
@@ -13857,6 +15028,41 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             }
         }
 
+        if (s_hotkey_capture != HOTKEY_CAPTURE_NONE) {
+            const char *cap_title = "BIND HOTKEY";
+            const char *cap_prompt = "Press any controller button...";
+            if (s_hotkey_capture == HOTKEY_CAPTURE_MENU_PAD) {
+                cap_title = "BIND MENU PAD";
+            } else if (s_hotkey_capture == HOTKEY_CAPTURE_DEBUG_PAD) {
+                cap_title = "BIND DEBUG PAD";
+            } else if (s_hotkey_capture == HOTKEY_CAPTURE_MENU_KEY) {
+                cap_title = "BIND MENU KEY";
+                cap_prompt = "Press any keyboard key...";
+            } else if (s_hotkey_capture == HOTKEY_CAPTURE_DEBUG_KEY) {
+                cap_title = "BIND DEBUG KEY";
+                cap_prompt = "Press any keyboard key...";
+            }
+            uint64_t now_ms = (uint64_t)SDL_GetTicks();
+            int rem_sec = (s_capture_deadline_ms > now_ms)
+                              ? (int)((s_capture_deadline_ms - now_ms + 999u) / 1000u)
+                              : 0;
+            char cap_sub[48];
+            snprintf(cap_sub, sizeof(cap_sub), "Esc or Click to cancel (%ds)", rem_sec);
+
+            int pw = MeasureSmallText(cap_prompt);
+            int sw = MeasureSmallText(cap_sub);
+            int dlg_w = ((pw > sw ? pw : sw) + 28 > 192) ? ((pw > sw ? pw : sw) + 28) : 192;
+            if (dlg_w > content_w - 8) dlg_w = content_w - 8;
+            int dlg_h = s_menu_full_font ? 58 : 52;
+            int dlg_x = content_x + (content_w - dlg_w) / 2;
+            int dlg_y = start_y + 42;
+            DrawThemedWindowPanel(pixels, stride, frame_w, frame_h, dlg_x, dlg_y, dlg_w, dlg_h, 0, 2, true, false);
+            int title_w = MeasureSmallText(cap_title);
+            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - title_w) / 2, dlg_y + 8, cap_title, 0xFFFFB040u);
+            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - pw) / 2, dlg_y + (s_menu_full_font ? 22 : 20), cap_prompt, 0xFFFFFFFFu);
+            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - sw) / 2, dlg_y + (s_menu_full_font ? 38 : 34), cap_sub, tc.subtext_col);
+        }
+
         /* Bottom separator */
         if (s_reset_confirm != RESET_CONFIRM_NONE) {
             const char *msg = "Reset settings to default?";
@@ -13864,6 +15070,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             else if (s_reset_confirm == RESET_CONFIRM_VIDEO) msg = "Reset Video settings to default?";
             else if (s_reset_confirm == RESET_CONFIRM_CRT) msg = "Reset CRT settings to default?";
             else if (s_reset_confirm == RESET_CONFIRM_BLOOM) msg = "Reset Bloom settings to default?";
+            else if (s_reset_confirm == RESET_CONFIRM_INPUT) msg = "Reset Input hotkeys to default?";
             else if (s_reset_confirm == RESET_CONFIRM_EXIT_LAUNCHER) msg = "Exit to Launcher?";
 #ifdef __ANDROID__
             else if (s_reset_confirm == RESET_CONFIRM_EXIT_DESKTOP) msg = "Exit to Android Launcher?";
@@ -13900,12 +15107,25 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                                 tc.div_r, tc.div_g, tc.div_b, 190);
 
         /* Bottom Navigation Hints Footer (centered, auto-fits width) */
-        const char *footer_text = "LB/RB: Tab | D-Pad: Move | A: Toggle | B/LT/Esc: Close";
+        char foot_full[96], foot_med[72], foot_short[56];
+        const char *pager_str = GetActivePadPagerLabel();
+        if (s_menu_pad_hotkey != 0u) {
+            char m_pad_lbl[24];
+            FormatPadHotkeyLabel(s_menu_pad_hotkey, m_pad_lbl, sizeof(m_pad_lbl));
+            snprintf(foot_full, sizeof(foot_full), "%s: Tab | D-Pad: Move | A: Toggle | B/%s/Esc: Close",
+                     pager_str, m_pad_lbl);
+        } else {
+            snprintf(foot_full, sizeof(foot_full), "%s: Tab | D-Pad: Move | A: Toggle | B/Esc: Close",
+                     pager_str);
+        }
+        snprintf(foot_med, sizeof(foot_med), "%s:Tab  D-Pad:Move  A:Set  B/Esc:Close", pager_str);
+        snprintf(foot_short, sizeof(foot_short), "%s:Tab  A:Set  B/Esc:Close", pager_str);
+        const char *footer_text = foot_full;
         if (MeasureSmallText(footer_text) > drawer_w - 12) {
-            footer_text = "LB/RB:Tab  D-Pad:Move  A:Set  B/Esc:Close";
+            footer_text = foot_med;
         }
         if (MeasureSmallText(footer_text) > drawer_w - 12) {
-            footer_text = "LB/RB:Tab  A:Set  B/Esc:Close";
+            footer_text = foot_short;
         }
         int foot_w = MeasureSmallText(footer_text);
         int foot_x = drawer_x + (drawer_w - foot_w) / 2;
@@ -13915,14 +15135,17 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         s_draw_full_font = false;
     } else {
         /*
-         * 10-Second "Menu [LT/F1]" (left) & "Debug [Hold RT/F2]" (right) Tabs:
-         * Stay on screen for 10 seconds (600 frames @ 60 FPS), then scroll
-         * offscreen to the left / right over 60 frames with identical timing.
+         * 10-Second Startup Hotkey Hint Tabs ("Menu [...]" & "Debug [...]"):
+         * Dynamically display the configured controller & keyboard hotkeys for
+         * 10 seconds (600 frames @ 60 FPS), then scroll offscreen over 60 frames.
          */
         if (s_frame_counter < 660) {
             const uint8_t btn_alpha = 210;
-            const int l_w = 86;
-            const int r_w = 104;
+            char left_tab[64], right_tab[64];
+            int l_w = 86, r_w = 104;
+            GetStartupHintTabsLayout(left_tab, sizeof(left_tab),
+                                     right_tab, sizeof(right_tab),
+                                     &l_w, &r_w);
             int l_off = 0;
             int r_off = 0;
             if (s_frame_counter >= 600) {
@@ -13930,21 +15153,21 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 l_off = -(t * l_w) / 60;
                 r_off = (t * r_w) / 60;
             }
-            /* Left tab: Menu [LT/F1] */
+            /* Left tab */
             int lx = l_off;
             DrawSemiTransparentRect(pixels, stride, frame_h, lx, 7, l_w, 13,
                                     tc.inact_r, tc.inact_g, tc.inact_b, btn_alpha);
             DrawSemiTransparentRect(pixels, stride, frame_h, lx + l_w - 2, 7, 2, 13,
                                     tc.accent_r, tc.accent_g, tc.accent_b, btn_alpha);
-            DrawSmallText(pixels, stride, frame_h, lx + 4, 10, "Menu [LT/F1]", 0xFFFFFFFF);
+            DrawSmallText(pixels, stride, frame_h, lx + 4, 10, left_tab, 0xFFFFFFFF);
 
-            /* Right tab: Debug [Hold RT/F2] */
+            /* Right tab */
             int rx = frame_w - r_w + r_off;
             DrawSemiTransparentRect(pixels, stride, frame_h, rx, 7, r_w, 13,
                                     tc.inact_r, tc.inact_g, tc.inact_b, btn_alpha);
             DrawSemiTransparentRect(pixels, stride, frame_h, rx, 7, 2, 13,
                                     tc.accent_r, tc.accent_g, tc.accent_b, btn_alpha);
-            DrawSmallText(pixels, stride, frame_h, rx + 5, 10, "Debug [Hold RT/F2]", 0xFFFFFFFF);
+            DrawSmallText(pixels, stride, frame_h, rx + 5, 10, right_tab, 0xFFFFFFFF);
         }
     }
 
@@ -14548,7 +15771,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                                     wp_tc.div_r, wp_tc.div_g, wp_tc.div_b, 190);
 
             const char *wp_f1 = "[A] Warp     [B] Close";
-            const char *wp_f2 = "Up/Dn: Scroll   LB/RB: +/-10";
+            char wp_f2[48];
+            snprintf(wp_f2, sizeof(wp_f2), "Up/Dn: Scroll   %s: +/-10", GetActivePadPagerLabel());
             int fw1 = MeasureSmallText(wp_f1);
             int fw2 = MeasureSmallText(wp_f2);
             DrawSmallText(pixels, stride, frame_h, wp_x + (wp_w - fw1) / 2, wp_y + 138, wp_f1, 0xFFFFFFFF);

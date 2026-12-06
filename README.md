@@ -8,6 +8,15 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+### v1.1.7
+- **Customizable Menu & Debug Overlay Hotkeys (Issue #9):**
+  - Added full gamepad and keyboard hotkey customization in **Settings → Input** (`Menu Hotkey (Pad)`, `Debug Hotkey (Pad)`, `Menu Hotkey (Key)`, `Debug Hotkey (Key)`, and `[ Reset Hotkeys to Default ]`), persisted in `Configs/input_config.json` (`SoeLoadInputConfig()` / `SoeSaveInputConfig()` / `SoeResetInputHotkeysToDefault()`).
+  - Supports cycling presets (`LT`, `RT`, `LB`, `RB`, `L3`, `R3`, `Share`, `Touch`, paddles `L4`/`R4`/`L5`/`R5`, 2-button combos such as `LB+RB`, `LT+RT`, `L3+R3`, `Back+LB`, `Back+RB`, `Back+Start`, `Back`, `Start`, `None`, plus keyboard presets) and interactive press-to-capture (`Y` on pad / `C` on key) so triggers (`LT`/`RT`) stay completely free for SNES `L`/`R` gameplay bindings.
+  - **Automatic Pager Conflict Avoidance:** When `LB` or `RB` is bound to Menu or Debug, `GetActivePadPagerMode()` automatically shifts in-menu tab switching and Warp/Jukebox/KeyTrade `+/-10` stepping from `LB/RB` to `LT/RT` (or `[`/`]`).
+- **Dynamic Startup Hint Tabs & UI Prompts:**
+  - Updated the startup Menu/Debug hint tabs (`GetStartupHintTabsLayout()`) and all menu headers, footers, **Input** summary box, **Help** tab, and Warp footer text to read and display the currently configured bindings dynamically and resize click hit-tests cleanly across compact (`6px`) and full (`8px`) menu fonts.
+- **All Platforms Updated (`v1.1.7`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10107`), and Windows x64 Setup Pack.
+
 ### v1.1.6
 - **Fixed Glass Dialog Icon / Currency Glyph Glitch:**
   - Fixed the original blue SNES window pattern leaking behind currency and icon glyphs (such as `Talons`, `Jewels`, `Gold Coins`, and `Credits` in shop and ingredient dialogs) instead of continuing the active colored Glass dialog background.
@@ -334,10 +343,12 @@ Keyboard bindings can be edited in `keybinds.ini` or configured in the launcher.
 | `Start` / `Select` | `Enter` / `Right Shift` | `Start` / `Back` |
 
 ### Settings, Debug & Host Shortcuts
+Both the **Settings Menu** and **Debug Overlay** hotkeys (gamepad and keyboard) can be customized in **Settings → Input** (cycle presets with Left/Right or press `Y` on pad / `C` on key to capture any button, combo, or key — saved to `Configs/input_config.json`). The startup hint tabs and menu footers update automatically to match your configured bindings, and menu tab switching (`LB`/`RB`) shifts to `LT`/`RT` (or `[`/`]`) if `LB`/`RB` is bound to a hotkey.
+
 | Shortcut | Action |
 |---|---|
-| `F1` / `Esc` / `LT` (Pad) | Toggle **Settings Slide-Out Menu** (`LB`/`RB` or `[`/`]` switches tabs; `B` on pad or `Z`/`Backspace`/`Esc` closes; mouse supported) |
-| `F2` / `` ` `` (Grave) / `RT` (Pad) | Toggle **Debug Tools Overlay** (`B` on pad or `F2`/`Esc` closes) |
+| `F1` / `Esc` / `LT` (Pad) *(default)* | Toggle **Settings Slide-Out Menu** (`LB`/`RB` or `LT`/`RT` or `[`/`]` switches tabs; `B` on pad or `Z`/`Backspace`/`Esc` closes; mouse supported) |
+| `F2` / `` ` `` (Grave) / `RT` (Pad) *(default)* | Toggle **Debug Tools Overlay** (`B` on pad or `Esc` closes) |
 | `Alt + Enter` | Toggle **Borderless Fullscreen** |
 | `Tab` | Hold **Turbo** (Fast-Forward) |
 | `F11` / `Select + R` (Pad) | Open **Save-State Browser** (`F2`–`F10` quick load, `Shift+F1`–`F10` quick save) |
@@ -360,7 +371,7 @@ Once **Skip launcher on boot** is checked, future launches boot straight into th
 
 ### Command-Line Flags & Saved Files
 - **CLI Flags:** `--launcher`, `--no-launcher`, `--rom <path>`, `--config <path>`, `--export-maps`, `--paused`, `--script <path>`, `--framedump <dir>`, `--help`
-- **Generated Config / Save Files:** `config.ini`, `keybinds.ini`, `rom.cfg`, `saves/save.srm`, `video_config.json`, `crt_config.json`, `bloom_config.json`, `dialog_config.json`, `map_pillarbox.json`
+- **Generated Config / Save Files:** `config.ini`, `keybinds.ini`, `rom.cfg`, `saves/save.srm`, `input_config.json`, `video_config.json`, `crt_config.json`, `bloom_config.json`, `dialog_config.json`, `map_pillarbox.json`
 
 ---
 
