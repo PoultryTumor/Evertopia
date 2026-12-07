@@ -1393,6 +1393,17 @@ static uint64_t s_screenshot_cooldown_until_ms = 0;
 static bool s_give_all_confirm_open = false;
 static int s_give_all_confirm_choice = 0; /* 0 = Cancel, 1 = Yes, Give All */
 
+/* One-time testing-only warning for Mode 7 debug tools (persisted in Configs/soe_debug.cfg) */
+typedef enum {
+    MODE7_WARN_PENDING_NONE = 0,
+    MODE7_WARN_PENDING_WINDWALKER,
+    MODE7_WARN_PENDING_SCENES
+} SoeMode7WarnPending;
+static bool s_mode7_debug_warn_accepted = false;
+static bool s_mode7_warn_open = false;
+static int s_mode7_warn_choice = 0; /* 0 = Cancel, 1 = Continue */
+static SoeMode7WarnPending s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
+
 /* Jukebox sub-window state (opened from Debug Tools) */
 static bool s_jukebox_open = false;
 /* Mode 7 Scenes sub-window state (opened from Debug Tools) */
@@ -3253,7 +3264,8 @@ static void SoeSaveDebugConfig(void)
     fprintf(f, "  \"fix_atlas_underflow\": %d,\n", s_fix_atlas_underflow ? 1 : 0);
     fprintf(f, "  \"fix_dog_leveling\": %d,\n", s_fix_dog_leveling ? 1 : 0);
     fprintf(f, "  \"fix_softlocks\": %d,\n", s_fix_softlocks ? 1 : 0);
-    fprintf(f, "  \"jukebox_keep_song\": %d\n", s_jukebox_lock_song ? 1 : 0);
+    fprintf(f, "  \"jukebox_keep_song\": %d,\n", s_jukebox_lock_song ? 1 : 0);
+    fprintf(f, "  \"mode7_debug_warn_accepted\": %d\n", s_mode7_debug_warn_accepted ? 1 : 0);
     fprintf(f, "}\n");
     fclose(f);
 }
@@ -3278,6 +3290,7 @@ static void SoeLoadDebugConfig(void)
         else if (sscanf(line, " \"fix_dog_leveling\": %d", &val) == 1) s_fix_dog_leveling = (val != 0);
         else if (sscanf(line, " \"fix_softlocks\": %d", &val) == 1) s_fix_softlocks = (val != 0);
         else if (sscanf(line, " \"jukebox_keep_song\": %d", &val) == 1) s_jukebox_lock_song = (val != 0);
+        else if (sscanf(line, " \"mode7_debug_warn_accepted\": %d", &val) == 1) s_mode7_debug_warn_accepted = (val != 0);
     }
     fclose(f);
 }
@@ -10508,6 +10521,12 @@ static void AdjustDebugOption(int option_index, int direction)
         s_debug_toast_timer = 90;
         break;
     case DBG_WINDWALKER: {
+        if (!s_mode7_debug_warn_accepted) {
+            s_mode7_warn_pending = MODE7_WARN_PENDING_WINDWALKER;
+            s_mode7_warn_choice = 0;
+            s_mode7_warn_open = true;
+            break;
+        }
         bool unlocked = (g_ram[0x22E5u] & 0x08u) != 0u;
         if (unlocked) {
             g_ram[0x22E5u] &= (uint8_t)~0x08u;
@@ -10536,9 +10555,32 @@ static void AdjustDebugOption(int option_index, int direction)
         else s_key_trade_open = false;
         break;
     case DBG_MODE7_SCENES:
-        if (direction >= 0) OpenMode7Window();
-        else s_mode7_win_open = false;
+        if (direction >= 0) {
+            if (!s_mode7_debug_warn_accepted) {
+                s_mode7_warn_pending = MODE7_WARN_PENDING_SCENES;
+                s_mode7_warn_choice = 0;
+                s_mode7_warn_open = true;
+            } else {
+                OpenMode7Window();
+            }
+        } else {
+            s_mode7_win_open = false;
+        }
         break;
+    }
+}
+
+static void AcceptMode7DebugWarning(void)
+{
+    SoeMode7WarnPending pending = s_mode7_warn_pending;
+    s_mode7_debug_warn_accepted = true;
+    s_mode7_warn_open = false;
+    s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
+    SoeSaveDebugConfig();
+    if (pending == MODE7_WARN_PENDING_WINDWALKER) {
+        AdjustDebugOption(DBG_WINDWALKER, 1);
+    } else if (pending == MODE7_WARN_PENDING_SCENES) {
+        OpenMode7Window();
     }
 }
 
@@ -10592,7 +10634,7 @@ static void TriggerDebugAction(int option_index)
         OpenKeyTradeWindow();
         break;
     case DBG_MODE7_SCENES:
-        OpenMode7Window();
+        AdjustDebugOption(DBG_MODE7_SCENES, 1);
         break;
     }
 }
@@ -10833,6 +10875,12 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 s_key_wait_release = true;
                 return false;
             }
+            if (s_mode7_warn_open) {
+                s_mode7_warn_open = false;
+                s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
+                s_key_wait_release = true;
+                return false;
+            }
             if (s_map_picker_open) {
                 s_map_picker_open = false;
                 s_key_wait_release = true;
@@ -10864,6 +10912,8 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     s_warp_win_open = false;
                     s_mode7_win_open = false;
                     s_give_all_confirm_open = false;
+                    s_mode7_warn_open = false;
+                    s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
                     s_key_wait_release = true;
                     SoePlayUiSfx(2);
                 }
@@ -10881,6 +10931,12 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
         if (is_menu_key) {
             if (s_give_all_confirm_open) {
                 s_give_all_confirm_open = false;
+                s_key_wait_release = true;
+                return false;
+            }
+            if (s_mode7_warn_open) {
+                s_mode7_warn_open = false;
+                s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
                 s_key_wait_release = true;
                 return false;
             }
@@ -10912,6 +10968,8 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     s_warp_win_open = false;
                     s_mode7_win_open = false;
                     s_give_all_confirm_open = false;
+                    s_mode7_warn_open = false;
+                    s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
                 }
             }
             return false;
@@ -11105,9 +11163,9 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 return false;
             }
 
-            /* 3. Check Give Everything confirmation dialog, Jukebox & Debug Window clicks */
+            /* 3. Check Give Everything / Mode 7 warning dialogs, Jukebox & Debug Window clicks */
             if (s_debug_overlay) {
-                if (!s_give_all_confirm_open &&
+                if (!s_give_all_confirm_open && !s_mode7_warn_open &&
                     fx >= badge_x && fx <= badge_x + badge_w && fy >= badge_y && fy <= badge_y + badge_h) {
                     uint8_t nv = s_map_pillarbox[cur_map_id & 0xFF] ? 0 : 1;
                     s_map_pillarbox[cur_map_id & 0xFF] = nv;
@@ -11125,6 +11183,21 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                         s_give_all_confirm_open = false;
                     } else if (fx < dlg_x || fx >= dlg_x + dlg_w || fy < dlg_y || fy >= dlg_y + dlg_h) {
                         s_give_all_confirm_open = false;
+                    }
+                    return false;
+                }
+                if (s_mode7_warn_open) {
+                    int dlg_x, dlg_y, dlg_w, dlg_h;
+                    GetGiveAllConfirmRect(frame_w, frame_h, &dlg_x, &dlg_y, &dlg_w, &dlg_h);
+                    if (fx >= dlg_x + 16 && fx < dlg_x + 104 && fy >= dlg_y + 64 && fy < dlg_y + 77) {
+                        s_mode7_warn_open = false;
+                        s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
+                    } else if (fx >= dlg_x + dlg_w - 112 && fx < dlg_x + dlg_w - 16 &&
+                               fy >= dlg_y + 64 && fy < dlg_y + 77) {
+                        AcceptMode7DebugWarning();
+                    } else if (fx < dlg_x || fx >= dlg_x + dlg_w || fy < dlg_y || fy >= dlg_y + dlg_h) {
+                        s_mode7_warn_open = false;
+                        s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
                     }
                     return false;
                 }
@@ -11257,6 +11330,8 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                             s_warp_win_open = false;
                             s_mode7_win_open = false;
                             s_give_all_confirm_open = false;
+                            s_mode7_warn_open = false;
+                            s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
                         } else {
                             TriggerDebugAction(s_dbg_selected_row);
                         }
@@ -11663,11 +11738,13 @@ static void PollMenuKeyboardDirect(void)
             s_warp_win_open = false;
             s_mode7_win_open = false;
             s_give_all_confirm_open = false;
+            s_mode7_warn_open = false;
+            s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
             s_map_picker_open = false;
         }
     }
     if (s_menu_open || s_debug_overlay || s_jukebox_open || s_key_trade_open ||
-        s_warp_win_open || s_mode7_win_open || s_give_all_confirm_open || s_map_picker_open) {
+        s_warp_win_open || s_mode7_win_open || s_give_all_confirm_open || s_mode7_warn_open || s_map_picker_open) {
         uint32_t tpad = SoeAndroidTouchGetPadMask();
         if (tpad & (1u << 4))  pad_up = true;        /* SNES_PAD_UP */
         if (tpad & (1u << 5))  pad_dn = true;        /* SNES_PAD_DOWN */
@@ -11778,6 +11855,8 @@ static void PollMenuKeyboardDirect(void)
             s_warp_win_open = false;
             s_mode7_win_open = false;
             s_give_all_confirm_open = false;
+            s_mode7_warn_open = false;
+            s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
             s_map_picker_open = false;
         } else {
             s_reset_confirm = RESET_CONFIRM_NONE;
@@ -11798,6 +11877,8 @@ static void PollMenuKeyboardDirect(void)
                 s_warp_win_open = false;
                 s_mode7_win_open = false;
                 s_give_all_confirm_open = false;
+                s_mode7_warn_open = false;
+                s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
                 s_rt_hold_triggered = true;
             } else if (GetLoadedMapId() == 9) {
                 s_debug_overlay = true;
@@ -12031,6 +12112,22 @@ static void PollMenuKeyboardDirect(void)
             }
             s_give_all_confirm_open = false;
         }
+    } else if (s_debug_overlay && s_mode7_warn_open) {
+        /* Route modal input to the one-time Mode 7 debug warning dialog */
+        if (cancel_down && !s_prev_pad_cancel) {
+            s_mode7_warn_open = false;
+            s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
+        } else if ((lf_down && !s_prev_left) || (rt_down && !s_prev_right) ||
+                   (up_down && !s_prev_up) || (dn_down && !s_prev_down)) {
+            s_mode7_warn_choice ^= 1;
+        } else if (act_down && !s_prev_act) {
+            if (s_mode7_warn_choice == 1) {
+                AcceptMode7DebugWarning();
+            } else {
+                s_mode7_warn_open = false;
+                s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
+            }
+        }
     } else if (s_debug_overlay && s_warp_win_open) {
         /* Route navigation to Warp Locations sub-window; B closes Warp window only */
         if (cancel_down && !s_prev_pad_cancel) {
@@ -12102,6 +12199,8 @@ static void PollMenuKeyboardDirect(void)
             s_warp_win_open = false;
             s_mode7_win_open = false;
             s_give_all_confirm_open = false;
+            s_mode7_warn_open = false;
+            s_mode7_warn_pending = MODE7_WARN_PENDING_NONE;
         } else if (up_down && !s_prev_up) {
             s_dbg_selected_row = (s_dbg_selected_row - 1 + DBG_TOTAL_COUNT) % DBG_TOTAL_COUNT;
         } else if (dn_down && !s_prev_down) {
@@ -17144,7 +17243,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                         s_warp_native_ov_h = (float)(box_h - 2);
                         s_warp_native_ov_fw = frame_w;
                         s_warp_native_ov_fh = frame_h;
-                        s_warp_native_ov_active = !s_give_all_confirm_open;
+                        s_warp_native_ov_active = !s_give_all_confirm_open && !s_mode7_warn_open;
                     } else if (!s_warp_preview_valid) {
                         DrawSmallTextWrappedCentered(pixels, stride, frame_h,
                                                      box_x, box_y, box_w, box_h,
@@ -17220,6 +17319,68 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             DrawSmallText(pixels, stride, frame_h,
                           yes_x + (yes_w - MeasureSmallText(y_lbl)) / 2, btn_y + 2,
                           y_lbl, (s_give_all_confirm_choice == 1) ? 0xFFFFFFFF : tc.subtext_col);
+
+            DrawSemiTransparentRect(pixels, stride, frame_h,
+                                    dlg_x + 10, dlg_y + 81, dlg_w - 20, 1,
+                                    tc.div_r, tc.div_g, tc.div_b, 190);
+            const char *c_foot = "A: Confirm   |   B: Cancel";
+            DrawSmallText(pixels, stride, frame_h,
+                          dlg_x + (dlg_w - MeasureSmallText(c_foot)) / 2, dlg_y + 85,
+                          c_foot, tc.subtext_col);
+        }
+
+        /* 6d. Render one-time testing-only warning modal for Mode 7 debug tools */
+        if (s_mode7_warn_open) {
+            int dlg_x, dlg_y, dlg_w, dlg_h;
+            GetGiveAllConfirmRect(frame_w, frame_h, &dlg_x, &dlg_y, &dlg_w, &dlg_h);
+
+            DrawSemiTransparentRect(pixels, stride, frame_h, 0, 0, frame_w, frame_h, 0, 0, 0, 125);
+            DrawThemedWindowPanel(pixels, stride, frame_w, frame_h,
+                                  dlg_x, dlg_y, dlg_w, dlg_h,
+                                  kDbgPanelAlphaBoost, 3, true, true);
+            DrawRomDialogFrame(pixels, stride, frame_w, frame_h, dlg_x, dlg_y, dlg_w / 8, dlg_h / 8);
+
+            const char *warn_title = "!! TESTING ONLY !!";
+            int wtw = MeasureSmallText(warn_title);
+            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - wtw) / 2, dlg_y + 10,
+                          warn_title, 0xFFFFB050);
+            DrawSemiTransparentRect(pixels, stride, frame_h,
+                                    dlg_x + 10, dlg_y + 21, dlg_w - 20, 1,
+                                    tc.div_r, tc.div_g, tc.div_b, 190);
+
+            const char *l1 = "For testing only! Do not use";
+            const char *l2 = "Mode 7 tools in normal gameplay.";
+            const char *l3 = "May disrupt story or spawns!";
+            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - MeasureSmallText(l1)) / 2, dlg_y + 26, l1, 0xFFFFFFFF);
+            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - MeasureSmallText(l2)) / 2, dlg_y + 37, l2, 0xFFFFFFFF);
+            DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - MeasureSmallText(l3)) / 2, dlg_y + 49, l3, 0xFFFF7070);
+
+            int btn_y = dlg_y + 64;
+            int btn_h = 13;
+            int cancel_x = dlg_x + 16, cancel_w = 88;
+            int yes_x = dlg_x + dlg_w - 16 - 96, yes_w = 96;
+            const char *c_lbl = "[ Cancel ]";
+            const char *y_lbl = "[ Continue ]";
+
+            if (s_mode7_warn_choice == 0) {
+                DrawThemedHighlightRect(pixels, stride, frame_h, cancel_x, btn_y, cancel_w, btn_h, &tc, true);
+            } else {
+                DrawSemiTransparentRect(pixels, stride, frame_h, cancel_x, btn_y, cancel_w, btn_h, 0, 0, 0, 95);
+                DrawRectOutline(pixels, stride, frame_h, cancel_x, btn_y, cancel_w, btn_h, tc.div_r, tc.div_g, tc.div_b, 180);
+            }
+            DrawSmallText(pixels, stride, frame_h,
+                          cancel_x + (cancel_w - MeasureSmallText(c_lbl)) / 2, btn_y + 2,
+                          c_lbl, (s_mode7_warn_choice == 0) ? 0xFFFFFFFF : tc.subtext_col);
+
+            if (s_mode7_warn_choice == 1) {
+                DrawThemedHighlightRect(pixels, stride, frame_h, yes_x, btn_y, yes_w, btn_h, &tc, true);
+            } else {
+                DrawSemiTransparentRect(pixels, stride, frame_h, yes_x, btn_y, yes_w, btn_h, 0, 0, 0, 95);
+                DrawRectOutline(pixels, stride, frame_h, yes_x, btn_y, yes_w, btn_h, tc.div_r, tc.div_g, tc.div_b, 180);
+            }
+            DrawSmallText(pixels, stride, frame_h,
+                          yes_x + (yes_w - MeasureSmallText(y_lbl)) / 2, btn_y + 2,
+                          y_lbl, (s_mode7_warn_choice == 1) ? 0xFFFFFFFF : tc.subtext_col);
 
             DrawSemiTransparentRect(pixels, stride, frame_h,
                                     dlg_x + 10, dlg_y + 81, dlg_w - 20, 1,

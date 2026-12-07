@@ -13,8 +13,9 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
   - Extended `SoeExportCurrentMap()` and `SoeExportAllMaps()` (`--export-maps`) to render the flat 1024×1024 Mode 7 Windwalker overworld directly from VRAM (`$0000..$3FFF` low-byte 128×128 tilemap + high-byte 8bpp tile graphics) using the active 256-color CGRAM palette.
   - Extracting maps now exports **both** the clean overworld (`Extract/MAPS/overworld.png`) and an annotated landing-zone map (`Extract/MAPS/overworld_landing_zones.png`) reading the ROM landing table (`$80:E061`) and Windwalker landing script (`0x12DB82..0x12DBFC`), with semi-transparent yellow circles for active landing zones, orange for the duplicate/unused Volcano zone, and crisp `ID: 0xXX (X, Y)` spawn labels.
   - Added `--export-overworld` CLI flag to export both `overworld.png` and `overworld_landing_zones.png` directly.
-- **Debug Tools → Mode 7 Scenes Pop-Out Launcher:**
+- **Debug Tools → Mode 7 Scenes Pop-Out Launcher & One-Time Testing Warning:**
   - Added a **Mode 7 Scenes [A] >** pop-out window (to the left of Debug Tools, matching the Jukebox layout) allowing one-click / gamepad / keyboard launch of all 8 ROM Mode 7 scenes (`$0E70 = 01, 02, 04, 05, 14, 15, 16, 17`: Windwalker Flight, Escape Pod / Volcano, Intro Pod Crash, Windwalker First Fly, and Rocket Prehistoria / Antiqua / Gothica / Ending cutscenes).
+  - Added a one-time **"Testing Only"** warning modal before using Mode 7 debug options (`Unlock Windwalker` and `Mode 7 Scenes`) advising against use during normal gameplay; accepting `[ Continue ]` persists `mode7_debug_warn_accepted` in `Configs/soe_debug.cfg` so it is only shown once.
 - **Automatic Widescreen for All Mode 7 Scenes:**
   - Mode 7 frames (`is_mode7`) now automatically render in widescreen with horizon extension whenever Original (SNES) mode is off, even when triggered from a pillarboxed host map.
 
