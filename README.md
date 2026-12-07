@@ -8,6 +8,17 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+### v1.2.2
+- **Fixed Black Screen After Mode 7 Debug Flight Landing & Cutscenes:**
+  - Appended native room-reload (`Opcode 0x22`) + fade-in (`Opcode 0x26`) to the Mode 7 Scenes debug launcher (`LaunchMode7Scene()` in `slide_menu.c`) inside `$81:98E8..$81:98FF`, and added a post-`$80:BC00` hook (`SoeMode7SceneReturnHook()` at `$8C:E6B4`) with `[Warp Monitor]` armed.
+  - **Windwalker Flight (`$01`) & Windwalker First Fly (`$05`)** now dynamically read your chosen landing zone (`$7E:237D`) and warp cleanly to the matching Fire Pit (`0x36` Prehistoria Fire Pit, `0x04` Bugmuck, `0x3A` Nobilia Fire Pit, or `0x39` Tinker's Fire Pit) with full VRAM/palette reload and fade-in.
+  - **Non-interactive Mode 7 cutscenes** (`Escape Pod / Volcano`, `Intro Pod Crash`, and all four `Rocket -> ...` scenes) now cleanly reload and return you to the exact map and tile position you launched them from instead of stranding you on a black screen with music.
+- **Ring Menu Windwalker Lands at Chosen Fire Pit:**
+  - Added `SoeRingWindwalkerReturnHook()` at `$8E:98BC` so landing from the **Unlock Windwalker** Ring Menu command warps directly to the Fire Pit you landed on (`$7E:237D`) instead of dumping you back in the departure room.
+- **Removed Mode 7 Debug Warning Modal:**
+  - Removed the one-time "Testing Only" warning dialog from `Unlock Windwalker` and `Mode 7 Scenes` now that Mode 7 launches and landings transition cleanly.
+- **All Platforms Updated (`v1.2.2`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10202`), and Windows x64 Setup Pack.
+
 ### v1.2.1
 - **Mode 7 Overworld PNG Map Exporter (Clean & Landing Zones Overlay):**
   - Extended `SoeExportCurrentMap()` and `SoeExportAllMaps()` (`--export-maps`) to render the flat 1024×1024 Mode 7 Windwalker overworld directly from VRAM (`$0000..$3FFF` low-byte 128×128 tilemap + high-byte 8bpp tile graphics) using the active 256-color CGRAM palette.
