@@ -345,6 +345,15 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char **argv)
             argv[i] = (char *)"--no-launcher";
             break;
         }
+        if (strcmp(argv[i], "--export-overworld") == 0) {
+#ifdef _WIN32
+            _putenv("SOE_EXPORT_OVERWORLD=1");
+#else
+            setenv("SOE_EXPORT_OVERWORLD", "1", 1);
+#endif
+            argv[i] = (char *)"--no-launcher";
+            break;
+        }
     }
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--export-music") == 0) {

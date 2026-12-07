@@ -412,6 +412,7 @@ enum {
     DBG_DOG_FORM = 8,       /* Cycle dog form (with right arrow) */
     DBG_JUKEBOX = 9,        /* Open Jukebox window to the left of Debug Tools */
     DBG_WARP = 10,          /* Warp to target map number */
+    DBG_MODE7_SCENES = 11,  /* Open Mode 7 Scenes launcher window to the left of Debug Tools */
     DBG_TOTAL_COUNT
 };
 
@@ -1394,6 +1395,9 @@ static int s_give_all_confirm_choice = 0; /* 0 = Cancel, 1 = Yes, Give All */
 
 /* Jukebox sub-window state (opened from Debug Tools) */
 static bool s_jukebox_open = false;
+/* Mode 7 Scenes sub-window state (opened from Debug Tools) */
+static bool s_mode7_win_open = false;
+static int s_mode7_cursor = 0;
 static uint8_t s_jukebox_songs[128];
 static int s_jukebox_song_count = 0;
 static bool s_jukebox_list_built = false;
@@ -4652,8 +4656,8 @@ static void GetDebugToolsRowLayout(int dbg_y, int *out_top_div_y, int *out_start
                                    int *out_row_h, int *out_bot_div_y, int *out_foot_y)
 {
     if (out_top_div_y) *out_top_div_y = dbg_y + 17;
-    if (out_start_y)   *out_start_y   = dbg_y + 21;
-    if (out_row_h)     *out_row_h     = 11;
+    if (out_start_y)   *out_start_y   = dbg_y + 20;
+    if (out_row_h)     *out_row_h     = 10;
     if (out_bot_div_y) *out_bot_div_y = dbg_y + 142;
     if (out_foot_y)    *out_foot_y    = dbg_y + 147;
 }
@@ -6069,7 +6073,110 @@ static void OpenJukeboxWindow(void)
     ClampJukeboxScroll();
     s_key_trade_open = false;
     s_warp_win_open = false;
+    s_mode7_win_open = false;
     s_jukebox_open = true;
+}
+
+typedef struct {
+    const char *name;
+    const char *tag;
+    uint8_t script[12];
+    uint8_t script_len;
+    int8_t  init_spot; /* >= 0: set $7E:237D before launch; -1: leave untouched */
+} SoeMode7SceneEntry;
+
+static const SoeMode7SceneEntry kMode7Scenes[] = {
+    { "Windwalker Flight",     "01", { 0x99, 0xB1, 0xB0, 0xB0, 0xB0, 0xB0, 0x82, 0xC0, 0x26, 0x00 }, 10,  0 },
+    { "Escape Pod / Volcano",  "02", { 0x99, 0xB2, 0x82, 0x36, 0xBD, 0x82, 0x43, 0xE8, 0x82, 0x80, 0x26, 0x00 }, 12, -1 },
+    { "Intro Pod Crash",       "04", { 0x99, 0xB4, 0xB0, 0xB0, 0x82, 0x34, 0xEC, 0x82, 0x40, 0x26, 0x00 }, 11, -1 },
+    { "Windwalker First Fly",  "05", { 0x99, 0xB5, 0xB0, 0xB0, 0xB0, 0xB0, 0x82, 0xC0, 0x26, 0x00 }, 10,  4 },
+    { "Rocket -> Prehistoria", "14", { 0x99, 0xE4, 0xB0, 0xB0, 0xB0, 0xB0, 0xB0, 0x26, 0x00 },  9, -1 },
+    { "Rocket -> Antiqua",     "15", { 0x99, 0xE5, 0xB0, 0xB0, 0xB0, 0xB0, 0xB0, 0x26, 0x00 },  9, -1 },
+    { "Rocket -> Gothica",     "16", { 0x99, 0xE6, 0xB0, 0xB0, 0xB0, 0xB0, 0xB0, 0x26, 0x00 },  9, -1 },
+    { "Rocket -> Ending",      "17", { 0x99, 0xE7, 0xB0, 0xB0, 0xB0, 0xB0, 0xB0, 0x26, 0x00 },  9, -1 },
+};
+static const int kMode7SceneCount = (int)(sizeof(kMode7Scenes) / sizeof(kMode7Scenes[0]));
+
+static void OpenMode7Window(void)
+{
+    if (s_mode7_cursor < 0 || s_mode7_cursor >= kMode7SceneCount) s_mode7_cursor = 0;
+    s_jukebox_open = false;
+    s_key_trade_open = false;
+    s_warp_win_open = false;
+    s_mode7_win_open = true;
+}
+
+static void StepMode7Cursor(int delta)
+{
+    if (kMode7SceneCount <= 0) return;
+    s_mode7_cursor = (s_mode7_cursor + delta + kMode7SceneCount * 8) % kMode7SceneCount;
+}
+
+static void LaunchMode7Scene(int idx)
+{
+    if (idx < 0 || idx >= kMode7SceneCount) return;
+    if (!g_ram || !g_snes || !g_snes->cart || !g_snes->cart->rom) return;
+
+    bool in_gameplay = (g_ram[0x0B29] & 0x03) == 0x03;
+    if (!in_gameplay) {
+        snprintf(s_debug_toast, sizeof(s_debug_toast), "Start Game First!");
+        s_debug_toast_timer = 90;
+        return;
+    }
+
+    const SoeMode7SceneEntry *sc = &kMode7Scenes[idx];
+    if (0x0198E8u + sc->script_len > g_snes->cart->romSize) return;
+
+    memcpy(&g_snes->cart->rom[0x0198E8u], sc->script, sc->script_len);
+    if (sc->init_spot >= 0) {
+        g_ram[0x237Du] = (uint8_t)sc->init_spot;
+        g_ram[0x237Eu] = 0x00;
+    } else if (ReadLe16(&g_ram[0x237Du]) >= 5u) {
+        g_ram[0x237Du] = 0x00;
+        g_ram[0x237Eu] = 0x00;
+    }
+
+    uint16_t thread_addr = 0;
+    for (uint16_t cand = 0x28FC; cand < 0x2F28; cand += 0x4F) {
+        if (g_ram[cand + 3] == 0) {
+            thread_addr = cand;
+            break;
+        }
+    }
+    if (thread_addr == 0) thread_addr = 0x2D9D;
+    g_ram[thread_addr + 0] = 0xE8;
+    g_ram[thread_addr + 1] = 0x98;
+    g_ram[thread_addr + 2] = 0x81;
+    g_ram[thread_addr + 3] = 0x02;
+    g_ram[thread_addr + 4] = 0x00;
+    g_ram[thread_addr + 5] = 0x00;
+    g_ram[thread_addr + 6] = 0x00;
+    g_ram[thread_addr + 7] = 0x00;
+
+    bool found = false;
+    for (int i = 0; i < 16; i++) {
+        uint16_t entry = (uint16_t)(g_ram[0x2F28 + i * 2] | (g_ram[0x2F29 + i * 2] << 8));
+        if (entry == thread_addr) { found = true; break; }
+        if (entry == 0) {
+            g_ram[0x2F28 + i * 2] = (uint8_t)(thread_addr & 0xFF);
+            g_ram[0x2F29 + i * 2] = (uint8_t)(thread_addr >> 8);
+            if (i < 15) {
+                g_ram[0x2F28 + (i + 1) * 2] = 0;
+                g_ram[0x2F29 + (i + 1) * 2] = 0;
+            }
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        g_ram[0x2F28] = (uint8_t)(thread_addr & 0xFF);
+        g_ram[0x2F29] = (uint8_t)(thread_addr >> 8);
+        g_ram[0x2F2A] = 0;
+        g_ram[0x2F2B] = 0;
+    }
+
+    s_mode7_win_open = false;
+    s_debug_overlay = false;
 }
 
 static void ClampKeyTradeScroll(void)
@@ -6092,6 +6199,7 @@ static void OpenKeyTradeWindow(void)
     ClampKeyTradeScroll();
     s_jukebox_open = false;
     s_warp_win_open = false;
+    s_mode7_win_open = false;
     s_key_trade_open = true;
 }
 
@@ -6205,6 +6313,7 @@ static void OpenWarpWindow(void)
     SelectWarpMapId(GetLoadedMapId());
     s_jukebox_open = false;
     s_key_trade_open = false;
+    s_mode7_win_open = false;
     s_warp_win_open = true;
 }
 
@@ -6969,13 +7078,337 @@ static void DebugExecuteWarp(uint16_t target_map)
     DebugExecuteWarpEx(target_map, false);
 }
 
+static void SoeBlendPngPixel(uint32_t *pixels, int img_w, int img_h, int x, int y,
+                             uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa)
+{
+    if (x < 0 || x >= img_w || y < 0 || y >= img_h || sa == 0) return;
+    uint32_t dst = pixels[y * img_w + x];
+    uint8_t dr = (uint8_t)(dst & 0xFFu);
+    uint8_t dg = (uint8_t)((dst >> 8) & 0xFFu);
+    uint8_t db = (uint8_t)((dst >> 16) & 0xFFu);
+    uint32_t inv = 255u - (uint32_t)sa;
+    uint8_t rr = (uint8_t)(((uint32_t)sr * sa + (uint32_t)dr * inv) / 255u);
+    uint8_t rg = (uint8_t)(((uint32_t)sg * sa + (uint32_t)dg * inv) / 255u);
+    uint8_t rb = (uint8_t)(((uint32_t)sb * sa + (uint32_t)db * inv) / 255u);
+    pixels[y * img_w + x] = (uint32_t)rr | ((uint32_t)rg << 8) | ((uint32_t)rb << 16) | 0xFF000000u;
+}
+
+static void SoeBlendPngCircle(uint32_t *pixels, int img_w, int img_h,
+                              int cx, int cy, int r,
+                              uint8_t fill_r, uint8_t fill_g, uint8_t fill_b, uint8_t fill_a,
+                              uint8_t edge_r, uint8_t edge_g, uint8_t edge_b, uint8_t edge_a)
+{
+    int r2 = r * r;
+    int inner_r = (r > 2) ? (r - 2) : 0;
+    int inner_r2 = inner_r * inner_r;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 <= r2) {
+                if (d2 >= inner_r2) {
+                    SoeBlendPngPixel(pixels, img_w, img_h, cx + dx, cy + dy,
+                                     edge_r, edge_g, edge_b, edge_a);
+                } else {
+                    SoeBlendPngPixel(pixels, img_w, img_h, cx + dx, cy + dy,
+                                     fill_r, fill_g, fill_b, fill_a);
+                }
+            }
+        }
+    }
+}
+
+static void SoeDrawPngText5x7(uint32_t *pixels, int img_w, int img_h,
+                              int x, int y, const char *text,
+                              uint8_t fg_r, uint8_t fg_g, uint8_t fg_b,
+                              int scale)
+{
+    if (!text || !text[0]) return;
+    if (scale < 1) scale = 1;
+    int len = (int)strlen(text);
+    int char_adv = 6 * scale;
+    int box_w = len * char_adv - scale + 8;
+    int box_h = 7 * scale + 6;
+
+    /* Clamp label inside image bounds */
+    if (x + box_w > img_w - 2) x = img_w - box_w - 2;
+    if (x < 2) x = 2;
+    if (y + box_h > img_h - 2) y = img_h - box_h - 2;
+    if (y < 2) y = 2;
+
+    /* Semi-transparent dark backdrop pill for crisp readability */
+    for (int py = 0; py < box_h; py++) {
+        for (int px = 0; px < box_w; px++) {
+            bool border = (px == 0 || py == 0 || px == box_w - 1 || py == box_h - 1);
+            if (border) {
+                SoeBlendPngPixel(pixels, img_w, img_h, x + px, y + py, fg_r, fg_g, fg_b, 200);
+            } else {
+                SoeBlendPngPixel(pixels, img_w, img_h, x + px, y + py, 10, 12, 18, 215);
+            }
+        }
+    }
+
+    int tx = x + 4;
+    int ty = y + 3;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)text[i];
+        static const uint8_t kLowerX[7] = {0, 0, 17, 10, 4, 10, 17};
+        const uint8_t *glyph = NULL;
+        if (c == 'x') {
+            glyph = kLowerX;
+        } else {
+            if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+            if (c >= 32 && c < 32 + 62) glyph = kFont5x7[c - 32];
+        }
+        if (glyph) {
+            for (int row = 0; row < 7; row++) {
+                uint8_t bits = glyph[row];
+                for (int col = 0; col < 5; col++) {
+                    if (bits & (1u << (4 - col))) {
+                        for (int sy = 0; sy < scale; sy++) {
+                            for (int sx = 0; sx < scale; sx++) {
+                                int px = tx + col * scale + sx;
+                                int py = ty + row * scale + sy;
+                                /* 1px black drop shadow */
+                                SoeBlendPngPixel(pixels, img_w, img_h, px + 1, py + 1, 0, 0, 0, 255);
+                                SoeBlendPngPixel(pixels, img_w, img_h, px, py, fg_r, fg_g, fg_b, 255);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        tx += char_adv;
+    }
+}
+
+/*
+ * Mode 7 Windwalker Overworld Map Exporter:
+ * Renders the 128x128 Mode 7 tilemap (VRAM low bytes $0000..$3FFF) and
+ * 8bpp tile graphics (VRAM high bytes $0000..$3FFF) using active CGRAM[0..255],
+ * then overlays the Windwalker landing zones from ROM $80:E061 and their
+ * destination Map ID + (X, Y) spawn coordinates from the Map 54 landing script.
+ */
+static bool SoeExportMode7OverworldMap(const char *out_path, bool draw_landing_zones)
+{
+    if (!g_snes || !g_snes->ppu || !g_snes->cart || !g_snes->cart->rom) return false;
+
+    const int img_w = 1024;
+    const int img_h = 1024;
+    uint32_t *pixels = (uint32_t *)calloc((size_t)img_w * (size_t)img_h, sizeof(uint32_t));
+    if (!pixels) return false;
+
+    uint32_t cgram_rgba[256];
+    for (int i = 0; i < 256; i++) {
+        uint16_t c = g_snes->ppu->cgram[i];
+        uint8_t r = (uint8_t)(((c & 0x1F) * 255) / 31);
+        uint8_t g = (uint8_t)((((c >> 5) & 0x1F) * 255) / 31);
+        uint8_t b = (uint8_t)((((c >> 10) & 0x1F) * 255) / 31);
+        cgram_rgba[i] = (uint32_t)r | ((uint32_t)g << 8) | ((uint32_t)b << 16) | 0xFF000000u;
+    }
+
+    const uint16_t *vram = g_snes->ppu->vram;
+    for (int ty = 0; ty < 128; ty++) {
+        for (int tx = 0; tx < 128; tx++) {
+            uint8_t tile_idx = (uint8_t)(vram[(uint32_t)ty * 128u + (uint32_t)tx] & 0xFFu);
+            for (int py = 0; py < 8; py++) {
+                int dy = ty * 8 + py;
+                for (int px = 0; px < 8; px++) {
+                    int dx = tx * 8 + px;
+                    uint8_t cidx = (uint8_t)((vram[(uint32_t)tile_idx * 64u +
+                                                  (uint32_t)py * 8u + (uint32_t)px] >> 8) & 0xFFu);
+                    pixels[dy * img_w + dx] = cgram_rgba[cidx];
+                }
+            }
+        }
+    }
+
+    /*
+     * ROM landing zone table at $80:E061 (file offset 0x00E061):
+     * 5 bytes per entry: [x1, y1, x2, y2, spot_id] in 8x8 tile coords,
+     * terminated by bit 7 set in spot_id (0xFF).
+     * Landing script at 0x12DB82 maps spot_id 0..4 to destination Map ID + (X, Y).
+     */
+    typedef struct {
+        uint8_t map_id;
+        uint8_t dest_x;
+        uint8_t dest_y;
+        bool is_unused_or_debug;
+    } WindwalkerDest;
+
+    static const WindwalkerDest kSpotDests[5] = {
+        { 0x36, 29, 41, false }, /* Spot 0: Prehistoria - Fire Eyes' Village Fire Pit */
+        { 0x36, 29, 41, true  }, /* Spot 1: Duplicate/unused Prehistoria zone -> 0x36 */
+        { 0x04,  9, 25, false }, /* Spot 2: Prehistoria - Jungle East (Bugmuck) */
+        { 0x3A, 11, 27, false }, /* Spot 3: Antiqua - Nobilia Fire Pit */
+        { 0x39, 39, 59, false }, /* Spot 4: Gothica - Tinker's Fire Pit */
+    };
+
+    const uint8_t *rom = g_snes->cart->rom;
+    const uint32_t table_off = 0x00E061u;
+    if (draw_landing_zones && table_off + 30u <= g_snes->cart->romSize) {
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *ent = &rom[table_off + (uint32_t)i * 5u];
+            uint8_t spot = ent[4];
+            if (spot & 0x80u) break;
+
+            int px0 = (int)ent[0] * 8;
+            int py0 = (int)ent[1] * 8;
+            int px1 = ((int)ent[2] + 1) * 8;
+            int py1 = ((int)ent[3] + 1) * 8;
+            int cx = (px0 + px1) / 2;
+            int cy = (py0 + py1) / 2;
+            int w = px1 - px0;
+            int h = py1 - py0;
+            int r = (w > h ? w : h) / 2;
+
+            uint8_t map_id = 0xFF;
+            uint8_t dest_x = 0, dest_y = 0;
+            bool is_dbg = true;
+            if (spot < 5) {
+                map_id = kSpotDests[spot].map_id;
+                dest_x = kSpotDests[spot].dest_x;
+                dest_y = kSpotDests[spot].dest_y;
+                is_dbg = kSpotDests[spot].is_unused_or_debug;
+            }
+
+            if (is_dbg) {
+                SoeBlendPngCircle(pixels, img_w, img_h, cx, cy, r,
+                                  255, 90, 0, 110, 255, 130, 30, 235);
+            } else {
+                SoeBlendPngCircle(pixels, img_w, img_h, cx, cy, r,
+                                  255, 230, 0, 110, 255, 245, 70, 235);
+            }
+
+            char label[64];
+            snprintf(label, sizeof(label), "ID: 0x%02X (%u, %u)",
+                     (unsigned)map_id, (unsigned)dest_x, (unsigned)dest_y);
+            int box_w = (int)strlen(label) * 12 - 2 + 8;
+            int lx = cx + r + 8;
+            int ly = cy - 10;
+            if (spot == 1) {
+                /* Spot 1 (Volcano): place label above circle in open ocean */
+                lx = cx - box_w / 2;
+                ly = cy - r - 26;
+            } else if (spot == 3) {
+                /* Spot 3 (Nobilia): place label above circle to avoid overlapping Spot 1 */
+                lx = cx - box_w / 2;
+                ly = cy - r - 26;
+            } else if (spot == 4) {
+                /* Spot 4 (Tinker's): place label below circle to avoid overlapping Spot 1 */
+                lx = cx - box_w / 2;
+                ly = cy + r + 8;
+            } else if (lx + box_w > img_w - 4) {
+                lx = cx - r - 8 - box_w;
+            }
+            if (is_dbg) {
+                SoeDrawPngText5x7(pixels, img_w, img_h, lx, ly, label, 255, 145, 50, 2);
+            } else {
+                SoeDrawPngText5x7(pixels, img_w, img_h, lx, ly, label, 255, 245, 120, 2);
+            }
+
+            fprintf(stderr, "[Overworld Export] Spot %u: tiles (%u..%u, %u..%u) px center=(%d,%d) r=%d -> %s%s\n",
+                    (unsigned)spot, (unsigned)ent[0], (unsigned)ent[2],
+                    (unsigned)ent[1], (unsigned)ent[3], cx, cy, r, label,
+                    is_dbg ? " [UNUSED/DUP]" : "");
+        }
+    }
+
+    int ret = stbi_write_png(out_path, img_w, img_h, 4, pixels, img_w * 4);
+    free(pixels);
+    if (!ret) {
+        fprintf(stderr, "[Map Export] Failed to write Mode 7 PNG to: %s\n", out_path);
+        return false;
+    }
+    fprintf(stderr, "[Map Export] Successfully exported Mode 7 overworld (1024x1024) to %s\n", out_path);
+    return true;
+}
+
+static bool SoeEnterWindwalkerMode7ForExport(void)
+{
+    if (!g_snes || !g_snes->cart || !g_snes->cart->rom || g_snes->cart->romSize <= 0x0198F0u) {
+        return false;
+    }
+    uint8_t *rom = g_snes->cart->rom;
+    rom[0x0198E8u] = 0x99; /* Mode 7 flight opcode */
+    rom[0x0198E9u] = 0xB1; /* $0E70 = 1 (Windwalker) */
+    rom[0x0198EAu] = 0xB0;
+    rom[0x0198EBu] = 0xB0;
+    rom[0x0198ECu] = 0xB0;
+    rom[0x0198EDu] = 0xB0;
+    rom[0x0198EEu] = 0xB0;
+    rom[0x0198EFu] = 0x00;
+
+    g_ram[0x237Du] = 0x00;
+    g_ram[0x237Eu] = 0x00;
+
+    uint16_t thread_addr = 0;
+    for (uint16_t cand = 0x28FC; cand < 0x2F28; cand += 0x4F) {
+        if (g_ram[cand + 3] == 0) {
+            thread_addr = cand;
+            break;
+        }
+    }
+    if (thread_addr == 0) thread_addr = 0x2D9D;
+    g_ram[thread_addr + 0] = 0xE8;
+    g_ram[thread_addr + 1] = 0x98;
+    g_ram[thread_addr + 2] = 0x81;
+    g_ram[thread_addr + 3] = 0x02;
+    g_ram[thread_addr + 4] = 0x00;
+    g_ram[thread_addr + 5] = 0x00;
+    g_ram[thread_addr + 6] = 0x00;
+    g_ram[thread_addr + 7] = 0x00;
+
+    bool found = false;
+    for (int i = 0; i < 16; i++) {
+        uint16_t entry = (uint16_t)(g_ram[0x2F28 + i * 2] | (g_ram[0x2F29 + i * 2] << 8));
+        if (entry == thread_addr) { found = true; break; }
+        if (entry == 0) {
+            g_ram[0x2F28 + i * 2] = (uint8_t)(thread_addr & 0xFF);
+            g_ram[0x2F29 + i * 2] = (uint8_t)(thread_addr >> 8);
+            if (i < 15) {
+                g_ram[0x2F28 + (i + 1) * 2] = 0;
+                g_ram[0x2F29 + (i + 1) * 2] = 0;
+            }
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        g_ram[0x2F28] = (uint8_t)(thread_addr & 0xFF);
+        g_ram[0x2F29] = (uint8_t)(thread_addr >> 8);
+        g_ram[0x2F2A] = 0;
+        g_ram[0x2F2B] = 0;
+    }
+
+    int m7_ready = 0;
+    for (int f = 0; f < 300; f++) {
+        WatchdogFrameStart();
+        GameRunOneFrame();
+        if (g_snes && g_snes->ppu &&
+            (g_snes->ppu->bgmode & 0x07) == 7 &&
+            !PPU_forcedBlank(g_snes->ppu) &&
+            PPU_brightness(g_snes->ppu) >= 15) {
+            m7_ready++;
+            if (m7_ready >= 3) return true;
+        } else {
+            m7_ready = 0;
+        }
+    }
+    return (g_snes && g_snes->ppu && (g_snes->ppu->bgmode & 0x07) == 7);
+}
+
 /*
  * Map Exporter: Composites and exports the currently loaded room from WRAM bank $7F,
  * VRAM 4bpp tile graphics, and CGRAM palettes into a pristine full-resolution PNG image.
+ * Automatically dispatches to the 1024x1024 Mode 7 overworld exporter when Mode 7 is active.
  */
 bool SoeExportCurrentMap(const char *out_path)
 {
     if (!g_snes || !g_snes->ppu || !g_snes->cart || !g_snes->cart->rom) return false;
+
+    if ((g_snes->ppu->bgmode & 0x07) == 7) {
+        return SoeExportMode7OverworldMap(out_path, true);
+    }
 
     uint8_t width = g_ram[0x08EE];
     uint8_t height = g_ram[0x08F0];
@@ -7301,6 +7734,22 @@ int SoeExportAllMaps(void)
             SoeAndroidDrawExtractProgress(prog_line, pct);
         }
 #endif
+    }
+
+    /* Export Mode 7 Windwalker Overworld: both clean map and annotated landing zones */
+    if (base_snap && base_size > 0) {
+        RtlLoadSnapshotFromMemory(base_snap, base_size);
+    }
+    g_ram[0x0B29] = 0x03;
+    DebugExecuteWarpEx(0x36u, true);
+    SoeWaitForMapReady(0x36u);
+    if (SoeEnterWindwalkerMode7ForExport()) {
+        if (SoeExportMode7OverworldMap("Extract/MAPS/overworld.png", false)) {
+            exported++;
+        }
+        if (SoeExportMode7OverworldMap("Extract/MAPS/overworld_landing_zones.png", true)) {
+            exported++;
+        }
     }
 
     if (base_snap) {
@@ -10086,6 +10535,10 @@ static void AdjustDebugOption(int option_index, int direction)
         if (direction >= 0) OpenKeyTradeWindow();
         else s_key_trade_open = false;
         break;
+    case DBG_MODE7_SCENES:
+        if (direction >= 0) OpenMode7Window();
+        else s_mode7_win_open = false;
+        break;
     }
 }
 
@@ -10137,6 +10590,9 @@ static void TriggerDebugAction(int option_index)
         break;
     case DBG_KEY_TRADE_ITEMS:
         OpenKeyTradeWindow();
+        break;
+    case DBG_MODE7_SCENES:
+        OpenMode7Window();
         break;
     }
 }
@@ -10394,12 +10850,19 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 SoePlayUiSfx(2);
                 return false;
             }
+            if (s_debug_overlay && s_mode7_win_open) {
+                s_mode7_win_open = false;
+                s_key_wait_release = true;
+                SoePlayUiSfx(2);
+                return false;
+            }
             if (s_debug_overlay) {
                 if (!event->key.repeat) {
                     s_debug_overlay = false;
                     s_jukebox_open = false;
                     s_key_trade_open = false;
                     s_warp_win_open = false;
+                    s_mode7_win_open = false;
                     s_give_all_confirm_open = false;
                     s_key_wait_release = true;
                     SoePlayUiSfx(2);
@@ -10447,6 +10910,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     s_jukebox_open = false;
                     s_key_trade_open = false;
                     s_warp_win_open = false;
+                    s_mode7_win_open = false;
                     s_give_all_confirm_open = false;
                 }
             }
@@ -10721,6 +11185,29 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     }
                 }
 
+                if (s_mode7_win_open) {
+                    int m7_x, m7_y, m7_w, m7_h;
+                    GetJukeboxWindowRect(frame_w, &m7_x, &m7_y, &m7_w, &m7_h);
+                    if (fx >= m7_x && fx < m7_x + m7_w && fy >= m7_y && fy < m7_y + m7_h) {
+                        int m7_start_y = m7_y + 32;
+                        int m7_row_h = 12;
+                        if (fy >= m7_start_y - 1 && fy < m7_start_y + kMode7SceneCount * m7_row_h) {
+                            int r = (fy - (m7_start_y - 1)) / m7_row_h;
+                            if (r >= 0 && r < kMode7SceneCount) {
+                                s_mode7_cursor = r;
+                                LaunchMode7Scene(s_mode7_cursor);
+                            }
+                        } else if (fy >= m7_y + 142 && fy < m7_y + m7_h - 6) {
+                            if (fx >= m7_x + m7_w / 2) {
+                                s_mode7_win_open = false;
+                            } else {
+                                LaunchMode7Scene(s_mode7_cursor);
+                            }
+                        }
+                        return false;
+                    }
+                }
+
                 if (s_jukebox_open) {
                     int jb_x, jb_y, jb_w, jb_h;
                     GetJukeboxWindowRect(frame_w, &jb_x, &jb_y, &jb_w, &jb_h);
@@ -10768,6 +11255,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                             s_jukebox_open = false;
                             s_key_trade_open = false;
                             s_warp_win_open = false;
+                            s_mode7_win_open = false;
                             s_give_all_confirm_open = false;
                         } else {
                             TriggerDebugAction(s_dbg_selected_row);
@@ -11173,12 +11661,13 @@ static void PollMenuKeyboardDirect(void)
             s_jukebox_open = false;
             s_key_trade_open = false;
             s_warp_win_open = false;
+            s_mode7_win_open = false;
             s_give_all_confirm_open = false;
             s_map_picker_open = false;
         }
     }
     if (s_menu_open || s_debug_overlay || s_jukebox_open || s_key_trade_open ||
-        s_warp_win_open || s_give_all_confirm_open || s_map_picker_open) {
+        s_warp_win_open || s_mode7_win_open || s_give_all_confirm_open || s_map_picker_open) {
         uint32_t tpad = SoeAndroidTouchGetPadMask();
         if (tpad & (1u << 4))  pad_up = true;        /* SNES_PAD_UP */
         if (tpad & (1u << 5))  pad_dn = true;        /* SNES_PAD_DOWN */
@@ -11287,6 +11776,7 @@ static void PollMenuKeyboardDirect(void)
             s_jukebox_open = false;
             s_key_trade_open = false;
             s_warp_win_open = false;
+            s_mode7_win_open = false;
             s_give_all_confirm_open = false;
             s_map_picker_open = false;
         } else {
@@ -11306,6 +11796,7 @@ static void PollMenuKeyboardDirect(void)
                 s_jukebox_open = false;
                 s_key_trade_open = false;
                 s_warp_win_open = false;
+                s_mode7_win_open = false;
                 s_give_all_confirm_open = false;
                 s_rt_hold_triggered = true;
             } else if (GetLoadedMapId() == 9) {
@@ -11572,6 +12063,17 @@ static void PollMenuKeyboardDirect(void)
         } else if ((rt_down && !s_prev_right) || (act_down && !s_prev_act)) {
             ActivateKeyTradeSelection(1);
         }
+    } else if (s_debug_overlay && s_mode7_win_open) {
+        /* Route navigation to Mode 7 Scenes sub-window; B closes sub-window only */
+        if (cancel_down && !s_prev_pad_cancel) {
+            s_mode7_win_open = false;
+        } else if (up_down && !s_prev_up) {
+            StepMode7Cursor(-1);
+        } else if (dn_down && !s_prev_down) {
+            StepMode7Cursor(1);
+        } else if (act_down && !s_prev_act) {
+            LaunchMode7Scene(s_mode7_cursor);
+        }
     } else if (s_debug_overlay && s_jukebox_open) {
         /* Route navigation to Jukebox sub-window; B closes Jukebox only */
         static bool s_prev_pad_keep = false;
@@ -11598,6 +12100,7 @@ static void PollMenuKeyboardDirect(void)
             s_jukebox_open = false;
             s_key_trade_open = false;
             s_warp_win_open = false;
+            s_mode7_win_open = false;
             s_give_all_confirm_open = false;
         } else if (up_down && !s_prev_up) {
             s_dbg_selected_row = (s_dbg_selected_row - 1 + DBG_TOTAL_COUNT) % DBG_TOTAL_COUNT;
@@ -12209,7 +12712,7 @@ static void PatchDialogWindowBackground(Ppu *ppu, bool glass_active)
 int SoeMenuPaused(void)
 {
     float menu_w = GetMenuWidth();
-    s_menu_paused = s_menu_open || (s_anim_x > -menu_w + 0.5f) || s_debug_overlay || s_jukebox_open || s_key_trade_open || s_warp_win_open;
+    s_menu_paused = s_menu_open || (s_anim_x > -menu_w + 0.5f) || s_debug_overlay || s_jukebox_open || s_key_trade_open || s_warp_win_open || s_mode7_win_open;
     return s_menu_paused ? 1 : 0;
 }
 
@@ -13334,6 +13837,7 @@ void SoeBeginSimFrame(unsigned number)
     static const char *s_auto_warp_env = NULL;
     static const char *s_cli_export_maps_env = NULL;
     static const char *s_cli_export_one_map_env = NULL;
+    static const char *s_cli_export_overworld_env = NULL;
     static const char *s_cli_export_music_env = NULL;
     static const char *s_cli_export_sfx_env = NULL;
     static const char *s_cli_export_spc_env = NULL;
@@ -13345,6 +13849,7 @@ void SoeBeginSimFrame(unsigned number)
         s_auto_warp_env = getenv("SOE_AUTO_WARP_TEST");
         s_cli_export_maps_env = getenv("SOE_EXPORT_ALL_MAPS");
         s_cli_export_one_map_env = getenv("SOE_EXPORT_MAP");
+        s_cli_export_overworld_env = getenv("SOE_EXPORT_OVERWORLD");
         s_cli_export_music_env = getenv("SOE_EXPORT_ALL_MUSIC");
         s_cli_export_sfx_env = getenv("SOE_EXPORT_ALL_SFX");
         s_cli_export_spc_env = getenv("SOE_EXPORT_ALL_SPC");
@@ -13432,6 +13937,33 @@ void SoeBeginSimFrame(unsigned number)
                 (unsigned)(g_snes && g_snes->ppu ? PPU_brightness(g_snes->ppu) : 0),
                 (unsigned)(g_snes && g_snes->ppu ? g_snes->ppu->cgram[0] : 0));
         exit(0);
+    }
+
+    if (s_cli_export_overworld_env && s_cli_export_overworld_env[0] && number == 10) {
+        if (g_window) {
+            SDL_HideWindow(g_window);
+        }
+        WatchdogSetEnabled(0);
+        for (int boot_f = 0; boot_f < 360; boot_f++) {
+            WatchdogFrameStart();
+            GameRunOneFrame();
+        }
+        g_ram[0x0B29] = 0x03;
+        if ((g_ram[0x0A33] | (g_ram[0x0A34] << 8)) == 0) {
+            g_ram[0x0A33] = 100; g_ram[0x0A35] = 100;
+            g_ram[0x0A7D] = 100; g_ram[0x0A7F] = 100;
+        }
+        DebugExecuteWarpEx(0x36u, true);
+        SoeWaitForMapReady(0x36u);
+        bool ok = false;
+        if (SoeEnterWindwalkerMode7ForExport()) {
+            bool ok_clean = SoeExportMode7OverworldMap("overworld.png", false);
+            bool ok_zones = SoeExportMode7OverworldMap("overworld_landing_zones.png", true);
+            ok = ok_clean && ok_zones;
+        }
+        fprintf(stderr, "[Overworld Exporter] bgmode=0x%02X ok=%d\n",
+                (unsigned)(g_snes && g_snes->ppu ? g_snes->ppu->bgmode : 0), ok ? 1 : 0);
+        exit(ok ? 0 : 1);
     }
 
     if (s_cli_export_music_env) {
@@ -13763,8 +14295,7 @@ void SoeBeginSimFrame(unsigned number)
     bool is_mode7 = ((ppu->bgmode & 0x07) == 7);
     bool has_window_mask = (ppu->screenWindowed[0] != 0) || (ppu->screenWindowed[1] != 0);
 
-    if (is_mode7 && !s_original_mode && !(s_pillarbox_enabled && map_pillarboxed) &&
-        !has_window_mask && number >= 60) {
+    if (is_mode7 && !s_original_mode && !has_window_mask && number >= 60) {
         const PpuExtraObject *extra_objs = NULL;
         size_t extra_cnt = SoeBuildMode7HorizonExtras(ppu, extra, &extra_objs);
         s_cur_left_space = extra;
@@ -16147,6 +16678,9 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             case DBG_KEY_TRADE_ITEMS:
                 snprintf(text_buf, sizeof(text_buf), "Key/Trade Items [A] >");
                 break;
+            case DBG_MODE7_SCENES:
+                snprintf(text_buf, sizeof(text_buf), "Mode 7 Scenes [A] >");
+                break;
             default:
                 text_buf[0] = '\0';
                 break;
@@ -16184,6 +16718,61 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             DrawSmallText(pixels, stride, frame_h, dbg_x + (dbg_w - dfw) / 2, dbg_foot_y,
                           dbg_foot, tc.subtext_col);
         }
+        }
+
+        /* 6a-m7. Render Mode 7 Scenes Sub-Window to the left of Debug Tools */
+        if (s_mode7_win_open) {
+            int m7_x, m7_y, m7_w, m7_h;
+            GetJukeboxWindowRect(frame_w, &m7_x, &m7_y, &m7_w, &m7_h);
+
+            SoeUiThemeColors m7_tc;
+            GetUiThemeColorsFor(DIALOG_THEME_BLUE_GLASS, &m7_tc);
+
+            DrawThemedWindowPanelFor(DIALOG_THEME_BLUE_GLASS, pixels, stride, frame_w, frame_h,
+                                     m7_x, m7_y, m7_w, m7_h,
+                                     kDbgPanelAlphaBoost, 3, true, true);
+            DrawRomDialogFrameForIndex(pixels, stride, frame_w, frame_h,
+                                       m7_x, m7_y, m7_w / 8, m7_h / 8, 0x0Au);
+
+            int m7_hdr_w = MeasureSmallText("== Mode 7 Scenes ==");
+            DrawSmallText(pixels, stride, frame_h, m7_x + (m7_w - m7_hdr_w) / 2, m7_y + 9,
+                          "== Mode 7 Scenes ==", 0xFFFFFFFF);
+
+            char m7_sub[64];
+            snprintf(m7_sub, sizeof(m7_sub), "Widescreen Mode 7  [%d/%d]",
+                     s_mode7_cursor + 1, kMode7SceneCount);
+            DrawSmallText(pixels, stride, frame_h, m7_x + 11, m7_y + 18, m7_sub, 0xFF90F0FFu);
+
+            DrawSemiTransparentRect(pixels, stride, frame_h,
+                                    m7_x + 9, m7_y + 27, m7_w - 18, 1,
+                                    m7_tc.div_r, m7_tc.div_g, m7_tc.div_b, 190);
+
+            int m7_start_y = m7_y + 32;
+            int m7_row_h = 12;
+            for (int r = 0; r < kMode7SceneCount; r++) {
+                int row_y = m7_start_y + r * m7_row_h;
+                bool is_sel = (r == s_mode7_cursor);
+                if (is_sel) {
+                    DrawThemedHighlightRect(pixels, stride, frame_h,
+                                            m7_x + 9, row_y - 1, m7_w - 18, 11, &m7_tc, true);
+                    DrawSmallText(pixels, stride, frame_h, m7_x + 12, row_y + 1, ">", 0xFFFFFFFF);
+                }
+                char tag_buf[12];
+                snprintf(tag_buf, sizeof(tag_buf), "$%s", kMode7Scenes[r].tag);
+                int tag_w = MeasureSmallText(tag_buf);
+                DrawSmallText(pixels, stride, frame_h, m7_x + m7_w - 12 - tag_w, row_y + 1,
+                              tag_buf, is_sel ? 0xFFFFE080u : 0xFF80C8E0u);
+                DrawSmallText(pixels, stride, frame_h, m7_x + 20, row_y + 1,
+                              kMode7Scenes[r].name, is_sel ? 0xFFFFFFFF : m7_tc.subtext_col);
+            }
+
+            DrawSemiTransparentRect(pixels, stride, frame_h,
+                                    m7_x + 9, m7_y + 142, m7_w - 18, 1,
+                                    m7_tc.div_r, m7_tc.div_g, m7_tc.div_b, 190);
+            const char *m7_foot = "[A] Launch  |  [B] Close";
+            int m7_fw = MeasureSmallText(m7_foot);
+            DrawSmallText(pixels, stride, frame_h, m7_x + (m7_w - m7_fw) / 2, m7_y + 147,
+                          m7_foot, m7_tc.subtext_col);
         }
 
         /* 6b. Render Jukebox Sub-Window to the left of Debug Tools (fixed steel border + Omnitopia Blue Glass, independent of in-game theme) */

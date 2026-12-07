@@ -8,6 +8,16 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+### v1.2.1
+- **Mode 7 Overworld PNG Map Exporter (Clean & Landing Zones Overlay):**
+  - Extended `SoeExportCurrentMap()` and `SoeExportAllMaps()` (`--export-maps`) to render the flat 1024×1024 Mode 7 Windwalker overworld directly from VRAM (`$0000..$3FFF` low-byte 128×128 tilemap + high-byte 8bpp tile graphics) using the active 256-color CGRAM palette.
+  - Extracting maps now exports **both** the clean overworld (`Extract/MAPS/overworld.png`) and an annotated landing-zone map (`Extract/MAPS/overworld_landing_zones.png`) reading the ROM landing table (`$80:E061`) and Windwalker landing script (`0x12DB82..0x12DBFC`), with semi-transparent yellow circles for active landing zones, orange for the duplicate/unused Volcano zone, and crisp `ID: 0xXX (X, Y)` spawn labels.
+  - Added `--export-overworld` CLI flag to export both `overworld.png` and `overworld_landing_zones.png` directly.
+- **Debug Tools → Mode 7 Scenes Pop-Out Launcher:**
+  - Added a **Mode 7 Scenes [A] >** pop-out window (to the left of Debug Tools, matching the Jukebox layout) allowing one-click / gamepad / keyboard launch of all 8 ROM Mode 7 scenes (`$0E70 = 01, 02, 04, 05, 14, 15, 16, 17`: Windwalker Flight, Escape Pod / Volcano, Intro Pod Crash, Windwalker First Fly, and Rocket Prehistoria / Antiqua / Gothica / Ending cutscenes).
+- **Automatic Widescreen for All Mode 7 Scenes:**
+  - Mode 7 frames (`is_mode7`) now automatically render in widescreen with horizon extension whenever Original (SNES) mode is off, even when triggered from a pillarboxed host map.
+
 ### v1.2.0
 - **HD Mode 7 Supersampled Affine Renderer & Settings Toggle:**
   - Added an **HD Mode 7** toggle in **Settings → Video** (`On` by default, persisted in `Configs/video_config.json`), rendering Mode 7 ground/world-map planes at native HD resolution (`Mode7Scale = 16`) with per-scanline HDMA interpolation and crisp texel sampling, while **Original (SNES)** mode forces `HD Mode 7` off (`Off (Orig)`) for authentic 256×224 output.
