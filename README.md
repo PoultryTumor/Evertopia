@@ -3,10 +3,11 @@
 A native PC static recompilation port of **Secret of Evermore** (SNES, USA), built on [snesrecomp](https://github.com/RetroPortingToolKit/snesrecomp) and [recomp-ui](https://github.com/RetroPortingToolKit/recomp-ui).
 
 > **Legal Notice:** You must legally own a copy of *Secret of Evermore* (USA). **No ROM data, copyrighted game code, or assets are distributed** in this repository or in any release package. Recompiled game C sources are generated locally on your machine from your own verified ROM dump.
-| | |
-|:---:|:---:|
-| <img width="640" height="360" alt="Screenshot from 2026-11-13 05-20-49" src="https://github.com/user-attachments/assets/de9d2d63-a7c4-4a8c-bd70-ef3d592dfd58" /> | <img width="640" height="360" alt="Screenshot from 2026-11-13 05-21-27" src="https://github.com/user-attachments/assets/d57a06f6-0387-4e3d-ab97-1f9a2c22ab6d" /> |
-| <img width="640" height="360" alt="Screenshot from 2026-11-18 00-32-38" src="https://github.com/user-attachments/assets/b9a19180-49a1-459e-af56-e39b22c23b5c" /> | <img width="640" height="360" alt="Screenshot from 2026-11-15 06-31-43" src="https://github.com/user-attachments/assets/87e98bc0-063f-4e8d-bd88-a885186a2dbc" /> |
+
+<img width="440" height="260" alt="Screenshot from 2026-11-13 05-20-49" src="https://github.com/user-attachments/assets/de9d2d63-a7c4-4a8c-bd70-ef3d592dfd58" />
+<img width="440" height="260" alt="Screenshot from 2026-11-13 05-21-27" src="https://github.com/user-attachments/assets/d57a06f6-0387-4e3d-ab97-1f9a2c22ab6d" />
+<img width="440" height="260" alt="Screenshot from 2026-11-18 00-32-38" src="https://github.com/user-attachments/assets/b9a19180-49a1-459e-af56-e39b22c23b5c" />
+<img width="440" height="260" alt="Screenshot from 2026-11-15 06-31-43" src="https://github.com/user-attachments/assets/87e98bc0-063f-4e8d-bd88-a885186a2dbc" /> 
 
 
 
