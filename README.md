@@ -4,7 +4,8 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 > **Legal Notice:** You must legally own a copy of *Secret of Evermore* (USA). **No ROM data, copyrighted game code, or assets are distributed** in this repository or in any release package. Recompiled game C sources are generated locally on your machine from your own verified ROM dump.
 
-<img width="550" height="533" alt="Screenshot from 2026-12-11 21-52-17" src="https://github.com/user-attachments/assets/3db926d2-b6bc-476a-80f0-b20ba0616001" />
+<img width="225" height="216" alt="Screenshot from 2026-12-11 21-52-17" src="https://github.com/user-attachments/assets/3db926d2-b6bc-476a-80f0-b20ba0616001" />
+<img width="440" height="260" alt="Screenshot from 2026-12-12 15-15-27" src="https://github.com/user-attachments/assets/86155bfb-f89c-4ae8-9c2f-18d7a088062e" />
 
 <img width="440" height="260" alt="Screenshot from 2026-12-11 21-54-08" src="https://github.com/user-attachments/assets/9fe81b30-49d6-4506-8beb-4b965d2dd6fa" />
 <img width="440" height="260" alt="Screenshot from 2026-12-11 21-53-27" src="https://github.com/user-attachments/assets/ed7f4358-9b37-42c4-96ad-fc376d4144c7" />
