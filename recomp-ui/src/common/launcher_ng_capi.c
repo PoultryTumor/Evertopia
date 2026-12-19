@@ -28,6 +28,8 @@
 static char g_last_relaunch_exe[512];
 static RecompLauncherSpcPlayer g_spc_player;
 static int g_has_spc_player = 0;
+static RecompLauncherSfxPlayer g_sfx_player;
+static int g_has_sfx_player = 0;
 
 void recomp_launcher_set_spc_player(const RecompLauncherSpcPlayer* player) {
     if (player) {
@@ -41,6 +43,20 @@ void recomp_launcher_set_spc_player(const RecompLauncherSpcPlayer* player) {
 
 const RecompLauncherSpcPlayer* recomp_launcher_get_spc_player(void) {
     return g_has_spc_player ? &g_spc_player : NULL;
+}
+
+void recomp_launcher_set_sfx_player(const RecompLauncherSfxPlayer* player) {
+    if (player) {
+        g_sfx_player = *player;
+        g_has_sfx_player = 1;
+    } else {
+        memset(&g_sfx_player, 0, sizeof(g_sfx_player));
+        g_has_sfx_player = 0;
+    }
+}
+
+const RecompLauncherSfxPlayer* recomp_launcher_get_sfx_player(void) {
+    return g_has_sfx_player ? &g_sfx_player : NULL;
 }
 
 void recomp_launcher_set_preserve_sdl(int preserve) {

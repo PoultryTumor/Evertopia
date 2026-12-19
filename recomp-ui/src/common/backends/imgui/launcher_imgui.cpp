@@ -53,6 +53,7 @@
   #define LNG_ImplSDL_Shutdown       ImGui_ImplSDL2_Shutdown
 #endif
 #include "imgui_impl_opengl3.h"
+#include "soe_map_viewer.hpp"
 
 #include <atomic>
 #include <thread>
@@ -2580,6 +2581,7 @@ static void draw_map_export_modal(LauncherModel* m, const LauncherTheme& th) {
 
             // Return to the main page (the blue opening screen)
             launcher_model_set_view(m, LNG_VIEW_DASHBOARD);
+            soe_map_viewer::on_map_export_finished(m);
         }
     } else {
         FILE* pf = fopen("Extract/MAPS/progress.txt", "r");
@@ -2780,6 +2782,12 @@ static std::atomic<int> s_sfx_export_target_id{0};
 static bool s_sfx_export_modal_open = false;
 static bool s_sfx_export_confirm_open = false;
 static int s_sfx_export_finish_delay = 0;
+static bool s_sfx_prompt_open_req = false;
+static bool s_open_jukebox_after_sfx_export = false;
+static bool s_sfx_tracks_dirty = false;
+static bool s_sfx_jukebox_open_req = false;
+static void refresh_sfx_tracks(void);
+static bool sfx_tracks_empty(void);
 
 static void start_sfx_export(LauncherModel* m) {
     if (s_sfx_export_running.load()) return;
@@ -2916,9 +2924,17 @@ static void draw_sfx_export_modal(LauncherModel* m, const LauncherTheme& th) {
             s_sfx_export_finish_delay = 0;
             s_sfx_export_modal_open = false;
             s_sfx_export_finished.store(false);
+            s_sfx_tracks_dirty = true;
+            refresh_sfx_tracks();
             ImGui::CloseCurrentPopup();
 
             launcher_model_set_view(m, LNG_VIEW_DASHBOARD);
+            if (s_open_jukebox_after_sfx_export) {
+                s_open_jukebox_after_sfx_export = false;
+                if (!sfx_tracks_empty()) {
+                    s_sfx_jukebox_open_req = true;
+                }
+            }
         }
     } else {
         FILE* pf = fopen("Extract/SFX/progress.txt", "r");
@@ -3792,23 +3808,275 @@ static void draw_spc_extract_prompt_modal(LauncherModel* m, const LauncherTheme&
 
     ImGui::TextColored(col(th.accent), "%s", ui_text("Extract Soundtrack (.SPC)"));
     ImGui::Spacing();
-    ImGui::TextWrapped("%s", ui_text("Soundtrack .SPC files have not been extracted yet. Extract them now for the SPC Jukebox?"));
+    ImGui::TextWrapped("%s", ui_text("Soundtrack (.SPC) files must be extracted first before playback. Extract them now?"));
     ImGui::Spacing();
 
     const float gap = px(10.0f);
     const float btn_w = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
     const float btn_h = px(32.0f);
 
-    if (ImGui::Button(ui_text("Yes, Extract"), ImVec2(btn_w, btn_h))) {
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::PushStyleColor(ImGuiCol_Button, col(th.accent));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, col(th.accent));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, col(th.accent));
+    ImGui::PushStyleColor(ImGuiCol_Text, col(th.accent_text));
+    const bool do_extract = ImGui::Button(ui_text("Extract"), ImVec2(btn_w, btn_h));
+    ImGui::PopStyleColor(4);
+    ImGui::SetItemDefaultFocus();
+    if (do_extract) {
         s_spc_prompt_open_req = false;
         s_open_jukebox_after_spc_export = true;
         ImGui::CloseCurrentPopup();
         start_spc_export(m);
     }
     ImGui::SameLine(0.0f, gap);
-    if (ImGui::Button(ui_text("No"), ImVec2(btn_w, btn_h))) {
+    if (ImGui::Button(ui_text("Cancel"), ImVec2(btn_w, btn_h)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
         s_spc_prompt_open_req = false;
         s_open_jukebox_after_spc_export = false;
+        ImGui::CloseCurrentPopup();
+    }
+
+    ImGui::EndPopup();
+}
+
+static std::vector<SpcTrackEntry> s_sfx_tracks;
+static bool s_sfx_tracks_scanned = false;
+static int s_sfx_jukebox_selected_idx = 0;
+static int s_sfx_jukebox_playing_idx = -1;
+static float s_sfx_jukebox_volume = 0.85f;
+static ImVec2 s_sfx_jukebox_anchor = ImVec2(0.0f, 0.0f);
+
+static bool sfx_tracks_empty(void) {
+    return s_sfx_tracks.empty();
+}
+
+static bool has_wav_ext_ci(const char* name) {
+    if (!name) return false;
+    size_t len = std::strlen(name);
+    if (len < 4) return false;
+    const char* ext = name + len - 4;
+    return (ext[0] == '.' &&
+            (ext[1] == 'w' || ext[1] == 'W') &&
+            (ext[2] == 'a' || ext[2] == 'A') &&
+            (ext[3] == 'v' || ext[3] == 'V'));
+}
+
+static void scan_sfx_dir_into(const char* dir_path, std::vector<SpcTrackEntry>& out) {
+#ifdef _WIN32
+    WIN32_FIND_DATAA fd;
+    std::string pat = std::string(dir_path) + "\\*.wav";
+    HANDLE h = FindFirstFileA(pat.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && has_wav_ext_ci(fd.cFileName)) {
+                SpcTrackEntry e;
+                e.filename = fd.cFileName;
+                e.display_name = e.filename.substr(0, e.filename.size() - 4);
+                e.full_path = std::string(dir_path) + "/" + e.filename;
+                out.push_back(std::move(e));
+            }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+#else
+    DIR* d = opendir(dir_path);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        if (has_wav_ext_ci(ent->d_name)) {
+            SpcTrackEntry e;
+            e.filename = ent->d_name;
+            e.display_name = e.filename.substr(0, e.filename.size() - 4);
+            e.full_path = std::string(dir_path) + "/" + e.filename;
+            out.push_back(std::move(e));
+        }
+    }
+    closedir(d);
+#endif
+}
+
+static void refresh_sfx_tracks(void) {
+    s_sfx_tracks.clear();
+    scan_sfx_dir_into("Extract/SFX", s_sfx_tracks);
+    if (s_sfx_tracks.empty()) {
+        scan_sfx_dir_into("extract/SFX", s_sfx_tracks);
+    }
+    std::sort(s_sfx_tracks.begin(), s_sfx_tracks.end(),
+              [](const SpcTrackEntry& a, const SpcTrackEntry& b) {
+                  return a.filename < b.filename;
+              });
+    if (s_sfx_jukebox_selected_idx >= (int)s_sfx_tracks.size()) {
+        s_sfx_jukebox_selected_idx = s_sfx_tracks.empty() ? 0 : (int)s_sfx_tracks.size() - 1;
+    }
+    if (s_sfx_jukebox_playing_idx >= (int)s_sfx_tracks.size()) {
+        s_sfx_jukebox_playing_idx = -1;
+    }
+    s_sfx_tracks_scanned = true;
+    s_sfx_tracks_dirty = false;
+}
+
+static void sfx_jukebox_play_index(int idx) {
+    if (idx < 0 || idx >= (int)s_sfx_tracks.size()) return;
+    const RecompLauncherSfxPlayer* sp = recomp_launcher_get_sfx_player();
+    if (!sp || !sp->play) return;
+    if (sp->set_volume) sp->set_volume(s_sfx_jukebox_volume);
+    if (sp->play(s_sfx_tracks[idx].full_path.c_str())) {
+        s_sfx_jukebox_selected_idx = idx;
+        s_sfx_jukebox_playing_idx = idx;
+    }
+}
+
+static void draw_sfx_jukebox_popup(const LauncherTheme& th) {
+    if (s_sfx_jukebox_open_req) {
+        ImGui::OpenPopup("SfxJukeboxPopup");
+        s_sfx_jukebox_open_req = false;
+    }
+    ImGui::SetNextWindowPos(s_sfx_jukebox_anchor, ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(px(410.0f), 0.0f), ImGuiCond_Always);
+    if (!ImGui::BeginPopup("SfxJukeboxPopup")) {
+        return;
+    }
+
+    const RecompLauncherSfxPlayer* sp = recomp_launcher_get_sfx_player();
+    int state = (sp && sp->get_state) ? sp->get_state() : 0; /* 0=stop,1=play,2=pause,3=fade */
+
+    ImGui::TextColored(col(th.accent), "%s", ui_text("SFX Jukebox"));
+    if (s_sfx_jukebox_playing_idx >= 0 && s_sfx_jukebox_playing_idx < (int)s_sfx_tracks.size() && state != 0) {
+        const char* prefix = (state == 2) ? "Paused: " : "Playing: ";
+        ImGui::TextColored(col(state == 2 ? th.text_muted : th.accent2), "%s%s",
+                           prefix, s_sfx_tracks[s_sfx_jukebox_playing_idx].display_name.c_str());
+    } else {
+        ImGui::TextColored(col(th.text_muted), "%s", ui_text("Stopped"));
+    }
+
+    ImGui::Spacing();
+    const bool has_tracks = !s_sfx_tracks.empty();
+    ImGui::BeginDisabled(!has_tracks || !sp);
+    const float btn_h = px(30.0f);
+    const float gap = px(8.0f);
+    const float avail_w = ImGui::GetContentRegionAvail().x;
+    const float nav_w = px(62.0f);
+    const float play_btn_w = px(118.0f);
+    const float stop_w = (avail_w - nav_w * 2.0f - play_btn_w - gap * 3.0f);
+    const float stop_btn_w = stop_w > px(76.0f) ? stop_w : px(76.0f);
+
+    if (ImGui::Button("|<##sfx_prev", ImVec2(nav_w, btn_h))) {
+        int n = (int)s_sfx_tracks.size();
+        int base = (s_sfx_jukebox_playing_idx >= 0 && state != 0) ? s_sfx_jukebox_playing_idx : s_sfx_jukebox_selected_idx;
+        int prev = (base + n - 1) % n;
+        sfx_jukebox_play_index(prev);
+    }
+    ImGui::SameLine(0, gap);
+    if (state == 1) {
+        if (ImGui::Button(ui_text("Pause"), ImVec2(play_btn_w, btn_h))) {
+            if (sp && sp->set_paused) sp->set_paused(1);
+        }
+    } else if (state == 2) {
+        if (ImGui::Button(ui_text("Resume"), ImVec2(play_btn_w, btn_h))) {
+            if (sp && sp->set_paused) sp->set_paused(0);
+        }
+    } else {
+        if (ImGui::Button(ui_text("Play"), ImVec2(play_btn_w, btn_h))) {
+            sfx_jukebox_play_index(s_sfx_jukebox_selected_idx);
+        }
+    }
+    ImGui::SameLine(0, gap);
+    if (ImGui::Button(ui_text("Stop"), ImVec2(stop_btn_w, btn_h))) {
+        if (sp && sp->stop) sp->stop();
+        s_sfx_jukebox_playing_idx = -1;
+    }
+    ImGui::SameLine(0, gap);
+    if (ImGui::Button(">|##sfx_next", ImVec2(nav_w, btn_h))) {
+        int n = (int)s_sfx_tracks.size();
+        int base = (s_sfx_jukebox_playing_idx >= 0 && state != 0) ? s_sfx_jukebox_playing_idx : s_sfx_jukebox_selected_idx;
+        int next = (base + 1) % n;
+        sfx_jukebox_play_index(next);
+    }
+
+    ImGui::Spacing();
+    int vol_pct = (int)(s_sfx_jukebox_volume * 100.0f + 0.5f);
+    ImGui::SetNextItemWidth(px(280.0f));
+    if (ImGui::SliderInt(ui_text("Volume"), &vol_pct, 0, 100, "%d%%")) {
+        s_sfx_jukebox_volume = (float)vol_pct / 100.0f;
+        if (sp && sp->set_volume) sp->set_volume(s_sfx_jukebox_volume);
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    if (ImGui::BeginChild("sfx_jb_track_list", ImVec2(0.0f, px(220.0f)), true)) {
+        for (int i = 0; i < (int)s_sfx_tracks.size(); i++) {
+            const bool is_cur_playing = (i == s_sfx_jukebox_playing_idx && state != 0);
+            const bool is_sel = (i == s_sfx_jukebox_selected_idx);
+            if (is_cur_playing) {
+                ImGui::PushStyleColor(ImGuiCol_Text, col(th.accent2));
+            }
+            if (ImGui::Selectable(s_sfx_tracks[i].display_name.c_str(), is_sel)) {
+                sfx_jukebox_play_index(i);
+            }
+            if (is_cur_playing) {
+                ImGui::PopStyleColor();
+            }
+        }
+    }
+    ImGui::EndChild();
+
+    ImGui::EndPopup();
+}
+
+static void draw_sfx_extract_prompt_modal(LauncherModel* m, const LauncherTheme& th) {
+    if (!s_sfx_prompt_open_req)
+        return;
+
+    static const char* kPromptPopup = "SFX Jukebox";
+    if (!ImGui::IsPopupOpen(kPromptPopup)) {
+        ImGui::OpenPopup(kPromptPopup);
+    }
+
+    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    ImGui::SetNextWindowPos(center, ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(px(380.0f), 0.0f), ImGuiCond_Always);
+
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize;
+
+    if (!ImGui::BeginPopupModal(kPromptPopup, nullptr, flags))
+        return;
+
+    ImGui::TextColored(col(th.accent), "%s", ui_text("Extract SFX to (.WAV)"));
+    ImGui::Spacing();
+    ImGui::TextWrapped("%s", ui_text("Sound effect (.WAV) files must be extracted first before playback. Extract them now?"));
+    ImGui::Spacing();
+
+    const float gap = px(10.0f);
+    const float btn_w = (ImGui::GetContentRegionAvail().x - gap) * 0.5f;
+    const float btn_h = px(32.0f);
+
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::PushStyleColor(ImGuiCol_Button, col(th.accent));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, col(th.accent));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, col(th.accent));
+    ImGui::PushStyleColor(ImGuiCol_Text, col(th.accent_text));
+    const bool do_extract = ImGui::Button(ui_text("Extract"), ImVec2(btn_w, btn_h));
+    ImGui::PopStyleColor(4);
+    ImGui::SetItemDefaultFocus();
+    if (do_extract) {
+        s_sfx_prompt_open_req = false;
+        s_open_jukebox_after_sfx_export = true;
+        ImGui::CloseCurrentPopup();
+        start_sfx_export(m);
+    }
+    ImGui::SameLine(0.0f, gap);
+    if (ImGui::Button(ui_text("Cancel"), ImVec2(btn_w, btn_h)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        s_sfx_prompt_open_req = false;
+        s_open_jukebox_after_sfx_export = false;
         ImGui::CloseCurrentPopup();
     }
 
@@ -5478,12 +5746,17 @@ void panel_controller_draw(LauncherModel* m, const LauncherTheme* th) {
         const float gap = px(6.0f);
         const float bh = px(32.0f);
         const float bw = availw - bh - gap;
-        if (ImGui::Button(ui_text("Extract Maps to (.PNG)"), ImVec2(bw, bh))) {
+        const float bw_maps = availw - (bh * 2.0f) - (gap * 2.0f);
+        if (ImGui::Button(ui_text("Extract Maps to (.PNG)"), ImVec2(bw_maps, bh))) {
             start_map_export(m);
         }
         ImGui::SameLine(0, gap);
         if (draw_folder_button("##open_maps_dir", "Open Extract/MAPS/ folder", *th, bh)) {
             open_extract_folder("Extract/MAPS");
+        }
+        ImGui::SameLine(0, gap);
+        if (soe_map_viewer::draw_map_viewer_button("##open_map_viewer", "Open Map Viewer", *th, bh, 1.0f)) {
+            soe_map_viewer::request_open(m);
         }
         ImGui::Dummy(ImVec2(0, px(6.0f)));
         if (ImGui::Button(ui_text("Extract Music to (.MP3)"), ImVec2(bw, bh))) {
@@ -16519,9 +16792,12 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
             ImGui::PopStyleColor();
         }
     ImGui::EndGroup();
-    {   // left-justified SPC Jukebox button in the top bar on the same line as Settings and Mods
+    {   // left-justified SPC Jukebox and SFX Jukebox buttons in the top bar on the same line as Settings and Mods
         if (!s_spc_tracks_scanned || s_spc_tracks_dirty) {
             refresh_spc_tracks();
+        }
+        if (!s_sfx_tracks_scanned || s_sfx_tracks_dirty) {
+            refresh_sfx_tracks();
         }
         const float jb_x = ImGui::GetItemRectMax().x + px(14.0f);
         const float jb_y = hdr_top + px(6.0f);
@@ -16539,6 +16815,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
                 ImVec2 bmin = ImGui::GetItemRectMin();
                 ImVec2 bmax = ImGui::GetItemRectMax();
                 s_jukebox_anchor = ImVec2(bmin.x, bmax.y + px(4.0f));
+                refresh_spc_tracks();
                 if (s_spc_tracks.empty()) {
                     s_spc_prompt_open_req = true;
                 } else {
@@ -16547,6 +16824,22 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
             }
             if (s_spc_tracks.empty() && ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s", ui_text("Extract Soundtrack (.SPC) required to enable SPC Jukebox."));
+            }
+
+            ImGui::SameLine(0.0f, px(6.0f));
+            if (ImGui::Button(ui_text("SFX Jukebox"), ImVec2(jb_w, jb_h))) {
+                ImVec2 bmin = ImGui::GetItemRectMin();
+                ImVec2 bmax = ImGui::GetItemRectMax();
+                s_sfx_jukebox_anchor = ImVec2(bmin.x, bmax.y + px(4.0f));
+                refresh_sfx_tracks();
+                if (s_sfx_tracks.empty()) {
+                    s_sfx_prompt_open_req = true;
+                } else {
+                    s_sfx_jukebox_open_req = true;
+                }
+            }
+            if (s_sfx_tracks.empty() && ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", ui_text("Extract SFX to (.WAV) required to enable SFX Jukebox."));
             }
         }
         ImGui::SetCursorPos(ImVec2(save_x, save_y));
@@ -16676,13 +16969,17 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
     draw_modal_backdrop_blur(th);
     draw_setup_wizard_modal(m, th);
     draw_map_export_modal(m, th);
+    soe_map_viewer::draw_extract_prompt_modal(m, th, 1.0f, start_map_export);
+    soe_map_viewer::draw_viewer_window(m, th, 1.0f);
     draw_music_export_confirm_modal(m, th);
     draw_music_export_modal(m, th);
     draw_sfx_export_confirm_modal(m, th);
+    draw_sfx_extract_prompt_modal(m, th);
     draw_sfx_export_modal(m, th);
     draw_spc_extract_prompt_modal(m, th);
     draw_spc_export_modal(m, th);
     draw_jukebox_popup(th);
+    draw_sfx_jukebox_popup(th);
     draw_bios_confirm_modal(m, th);
     draw_bios_play_modal(m, th);
     draw_pgo_confirm_modal(m, th);
@@ -17290,8 +17587,17 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
                 m->mod_status[0] = '\0';
                 if (completion == LauncherModPreparation::Completion::Launch) {
                     const RecompLauncherSpcPlayer* sp = recomp_launcher_get_spc_player();
+                    const RecompLauncherSfxPlayer* sfxp = recomp_launcher_get_sfx_player();
+                    bool fading_any = false;
                     if (sp && sp->get_state && sp->get_state() == 1 && sp->begin_fadeout) {
                         sp->begin_fadeout(500);
+                        fading_any = true;
+                    }
+                    if (sfxp && sfxp->get_state && sfxp->get_state() == 1 && sfxp->begin_fadeout) {
+                        sfxp->begin_fadeout(500);
+                        fading_any = true;
+                    }
+                    if (fading_any) {
                         jukebox_pending_action = LNG_ACTION_LAUNCH;
                     } else {
                         m->action = LNG_ACTION_LAUNCH;
@@ -17557,15 +17863,27 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
             (m->action == LNG_ACTION_LAUNCH || m->action == LNG_ACTION_RELAUNCH) &&
             jukebox_pending_action == LNG_ACTION_NONE) {
             const RecompLauncherSpcPlayer* sp = recomp_launcher_get_spc_player();
+            const RecompLauncherSfxPlayer* sfxp = recomp_launcher_get_sfx_player();
+            bool fading_any = false;
             if (sp && sp->get_state && sp->get_state() == 1 && sp->begin_fadeout) {
                 sp->begin_fadeout(500);
+                fading_any = true;
+            }
+            if (sfxp && sfxp->get_state && sfxp->get_state() == 1 && sfxp->begin_fadeout) {
+                sfxp->begin_fadeout(500);
+                fading_any = true;
+            }
+            if (fading_any) {
                 jukebox_pending_action = m->action;
                 m->action = LNG_ACTION_NONE;
             }
         }
         if (jukebox_pending_action != LNG_ACTION_NONE) {
             const RecompLauncherSpcPlayer* sp = recomp_launcher_get_spc_player();
-            if (p->should_quit || !sp || !sp->is_fading || !sp->is_fading()) {
+            const RecompLauncherSfxPlayer* sfxp = recomp_launcher_get_sfx_player();
+            const bool spc_fading = (sp && sp->is_fading && sp->is_fading());
+            const bool sfx_fading = (sfxp && sfxp->is_fading && sfxp->is_fading());
+            if (p->should_quit || (!spc_fading && !sfx_fading)) {
                 if (!p->should_quit) {
                     m->action = jukebox_pending_action;
                 }
@@ -17577,14 +17895,19 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
     if (const RecompLauncherSpcPlayer* sp = recomp_launcher_get_spc_player()) {
         if (sp->shutdown) sp->shutdown();
     }
+    if (const RecompLauncherSfxPlayer* sfxp = recomp_launcher_get_sfx_player()) {
+        if (sfxp->shutdown) sfxp->shutdown();
+    }
     jukebox_free_dancer();
     s_jukebox_playing_idx = -1;
+    s_sfx_jukebox_playing_idx = -1;
 
     launcher_boot_timing_mark("rui:action_requested");
     if (s_modal_blur_tex != 0) {
         glDeleteTextures(1, &s_modal_blur_tex);
         s_modal_blur_tex = 0;
     }
+    soe_map_viewer::shutdown();
     card_manager_ui::shutdown();
     launcher_input_shutdown();
     launcher_boot_timing_mark("rui:input_closed");

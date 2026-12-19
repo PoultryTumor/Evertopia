@@ -16413,12 +16413,16 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             }
             const char *pager_str = GetActivePadPagerLabel();
 
+#ifndef SNES_GAME_VERSION
+#define SNES_GAME_VERSION "dev"
+#endif
             if (s_menu_full_font) {
-                char help_tabs[96], help_dbg[128];
+                char help_title[64], help_tabs[96], help_dbg[128];
+                snprintf(help_title, sizeof(help_title), "Evertopia - v%s", SNES_GAME_VERSION);
                 snprintf(help_tabs, sizeof(help_tabs), "Tabs: %s or [ / ] or click tab bar", pager_str);
                 snprintf(help_dbg, sizeof(help_dbg), "Debug: %s for Warps & Stats", dbg_combo);
                 const char *kHelpLines[12] = {
-                    "Secret of Evermore (Evertopia)",
+                    help_title,
                     "Move: D-Pad/Arrows | A: Toggle | B: Close",
                     help_tabs,
                     "Visuals: CRT, Bloom & Glass UI themes",
@@ -16436,10 +16440,11 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 4 + li * 12, kHelpLines[li], lc);
                 }
             } else {
-                char help_tabs[96], help_dbg[128];
+                char help_title[80], help_tabs[96], help_dbg[128];
+                snprintf(help_title, sizeof(help_title), "Evertopia - v%s (Secret of Evermore)", SNES_GAME_VERSION);
                 snprintf(help_tabs, sizeof(help_tabs), "Switch Tab: %s (or [ / ]), or click header", pager_str);
                 snprintf(help_dbg, sizeof(help_dbg), "Debug Menu: %s opens Warps, Forms, Stats", dbg_combo);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 4,  "Secret of Evermore PC Native Recompilation (Evertopia)", 0xFFFFFFFF);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 4,  help_title, 0xFFFFFFFF);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 14, "----------------------------------------", tc.muted_col);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 24, "Navigation: D-Pad / Arrows; A toggles; B / Esc closes", tc.subtext_col);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 35, help_tabs, tc.subtext_col);

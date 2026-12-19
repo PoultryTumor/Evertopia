@@ -423,6 +423,415 @@ static void JbShutdown(void)
     }
 }
 
+/* =========================================================================
+ * WAV SFX Jukebox Player (independent stream for Extract/SFX/*.wav)
+ * ========================================================================= */
+
+static SDL_Mutex *s_sfx_mutex = NULL;
+static int16_t *s_sfx_pcm = NULL; /* interleaved stereo 16-bit */
+static uint32_t s_sfx_total_frames = 0;
+static uint32_t s_sfx_sample_rate = 32040;
+static double s_sfx_pos = 0.0;
+static int s_sfx_state = SPC_STATE_STOPPED;
+static float s_sfx_volume = 0.85f;
+static uint32_t s_sfx_fade_total_samples = 0;
+static uint32_t s_sfx_fade_pos_samples = 0;
+
+#if SNESRECOMP_SDL3
+static SDL_AudioStream *s_sfx_stream = NULL;
+static const int s_sfx_out_freq = 32040;
+#else
+static SDL_AudioDeviceID s_sfx_dev = 0;
+static int s_sfx_out_freq = 48000;
+#endif
+
+static int16_t *s_sfx_mix_buf = NULL;
+static size_t s_sfx_mix_cap = 0;
+
+static void SfxEnsureMutex(void)
+{
+    if (!s_sfx_mutex) {
+        s_sfx_mutex = SDL_CreateMutex();
+    }
+}
+
+static void SfxLock(void)
+{
+    SfxEnsureMutex();
+    if (s_sfx_mutex) SDL_LockMutex(s_sfx_mutex);
+}
+
+static void SfxUnlock(void)
+{
+    if (s_sfx_mutex) SDL_UnlockMutex(s_sfx_mutex);
+}
+
+static uint16_t ReadU16LE(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t ReadU32LE(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool SfxLoadWavBuffer(const uint8_t *data, size_t size,
+                             int16_t **out_pcm, uint32_t *out_frames, uint32_t *out_rate)
+{
+    if (!data || size < 44u) return false;
+    if (memcmp(data, "RIFF", 4) != 0 || memcmp(data + 8, "WAVE", 4) != 0) return false;
+
+    bool have_fmt = false;
+    uint16_t audio_fmt = 0;
+    uint16_t channels = 0;
+    uint32_t sample_rate = 0;
+    uint16_t bits_per_sample = 0;
+
+    const uint8_t *pcm_data = NULL;
+    uint32_t pcm_bytes = 0;
+
+    size_t off = 12u;
+    while (off + 8u <= size) {
+        const uint8_t *hdr = data + off;
+        uint32_t chunk_sz = ReadU32LE(hdr + 4);
+        size_t payload_off = off + 8u;
+        if (payload_off > size) break;
+        size_t avail = size - payload_off;
+        size_t safe_sz = (chunk_sz <= avail) ? (size_t)chunk_sz : avail;
+
+        if (memcmp(hdr, "fmt ", 4) == 0 && safe_sz >= 16u) {
+            const uint8_t *f = data + payload_off;
+            audio_fmt = ReadU16LE(f + 0);
+            channels = ReadU16LE(f + 2);
+            sample_rate = ReadU32LE(f + 4);
+            bits_per_sample = ReadU16LE(f + 14);
+            have_fmt = true;
+        } else if (memcmp(hdr, "data", 4) == 0) {
+            pcm_data = data + payload_off;
+            pcm_bytes = (uint32_t)safe_sz;
+            if (have_fmt) break;
+        }
+
+        size_t step = (size_t)chunk_sz + ((chunk_sz & 1u) ? 1u : 0u);
+        if (payload_off + step <= off) break;
+        off = payload_off + step;
+    }
+
+    if (!have_fmt || !pcm_data || pcm_bytes == 0) return false;
+    if (audio_fmt != 1u || bits_per_sample != 16u) return false;
+    if (channels != 1u && channels != 2u) return false;
+    if (sample_rate == 0u || sample_rate > 192000u) return false;
+
+    uint32_t bytes_per_frame = (uint32_t)channels * 2u;
+    uint32_t frames = pcm_bytes / bytes_per_frame;
+    if (frames == 0u) return false;
+
+    int16_t *stereo = (int16_t *)malloc((size_t)frames * 2u * sizeof(int16_t));
+    if (!stereo) return false;
+
+    if (channels == 2u) {
+        memcpy(stereo, pcm_data, (size_t)frames * 4u);
+    } else {
+        const int16_t *mono = (const int16_t *)pcm_data;
+        for (uint32_t i = 0; i < frames; i++) {
+            stereo[i * 2u] = mono[i];
+            stereo[i * 2u + 1u] = mono[i];
+        }
+    }
+
+    *out_pcm = stereo;
+    *out_frames = frames;
+    *out_rate = sample_rate;
+    return true;
+}
+
+static void SfxGenerateOutStereoLocked(int16_t *out, uint32_t frames, int out_rate)
+{
+    if (!s_sfx_pcm || s_sfx_total_frames == 0u ||
+        s_sfx_state == SPC_STATE_STOPPED || s_sfx_state == SPC_STATE_PAUSED) {
+        memset(out, 0, (size_t)frames * 2u * sizeof(int16_t));
+        return;
+    }
+
+    if (out_rate <= 0) out_rate = 32040;
+    double step = (double)s_sfx_sample_rate / (double)out_rate;
+
+    for (uint32_t i = 0; i < frames; i++) {
+        if (s_sfx_pos >= (double)s_sfx_total_frames) {
+            s_sfx_state = SPC_STATE_STOPPED;
+            s_sfx_fade_total_samples = 0;
+            s_sfx_fade_pos_samples = 0;
+            memset(out + i * 2u, 0, (size_t)(frames - i) * 2u * sizeof(int16_t));
+            return;
+        }
+
+        uint32_t idx0 = (uint32_t)s_sfx_pos;
+        uint32_t idx1 = (idx0 + 1u < s_sfx_total_frames) ? (idx0 + 1u) : idx0;
+        double frac = s_sfx_pos - (double)idx0;
+
+        double l = (double)s_sfx_pcm[idx0 * 2u] +
+                   ((double)s_sfx_pcm[idx1 * 2u] - (double)s_sfx_pcm[idx0 * 2u]) * frac;
+        double r = (double)s_sfx_pcm[idx0 * 2u + 1u] +
+                   ((double)s_sfx_pcm[idx1 * 2u + 1u] - (double)s_sfx_pcm[idx0 * 2u + 1u]) * frac;
+
+        float gain = s_sfx_volume;
+        if (s_sfx_state == SPC_STATE_FADING) {
+            if (s_sfx_fade_total_samples == 0 || s_sfx_fade_pos_samples >= s_sfx_fade_total_samples) {
+                gain = 0.0f;
+                s_sfx_state = SPC_STATE_STOPPED;
+            } else {
+                float t = (float)s_sfx_fade_pos_samples / (float)s_sfx_fade_total_samples;
+                float rem = 1.0f - t;
+                gain *= rem * rem;
+                s_sfx_fade_pos_samples++;
+            }
+        }
+
+        int32_t sl = (int32_t)(l * (double)gain);
+        int32_t sr = (int32_t)(r * (double)gain);
+        if (sl > 32767) sl = 32767;
+        else if (sl < -32768) sl = -32768;
+        if (sr > 32767) sr = 32767;
+        else if (sr < -32768) sr = -32768;
+
+        out[i * 2u]      = (int16_t)sl;
+        out[i * 2u + 1u] = (int16_t)sr;
+        s_sfx_pos += step;
+    }
+}
+
+#if SNESRECOMP_SDL3
+static void SDLCALL SfxAudioStreamCallback(void *userdata, SDL_AudioStream *stream,
+                                           int additional_amount, int total_amount)
+{
+    (void)userdata;
+    (void)total_amount;
+    if (additional_amount <= 0) return;
+
+    uint32_t frames = (uint32_t)(additional_amount / 4);
+    if (frames == 0) return;
+
+    if ((size_t)frames > s_sfx_mix_cap) {
+        int16_t *nb = (int16_t *)realloc(s_sfx_mix_buf, (size_t)frames * 2u * sizeof(int16_t));
+        if (!nb) return;
+        s_sfx_mix_buf = nb;
+        s_sfx_mix_cap = (size_t)frames;
+    }
+
+    SfxLock();
+    SfxGenerateOutStereoLocked(s_sfx_mix_buf, frames, s_sfx_out_freq);
+    SfxUnlock();
+
+    SDL_PutAudioStreamData(stream, s_sfx_mix_buf, (int)(frames * 4u));
+}
+#else
+static void SDLCALL SfxAudioCallback(void *userdata, Uint8 *stream, int len)
+{
+    (void)userdata;
+    int16_t *out = (int16_t *)stream;
+    int out_frames = len / 4;
+    if (out_frames <= 0) return;
+
+    SfxLock();
+    SfxGenerateOutStereoLocked(out, (uint32_t)out_frames, s_sfx_out_freq);
+    SfxUnlock();
+}
+#endif
+
+static bool SfxEnsureAudioOpen(void)
+{
+    if (!SDL_WasInit(SDL_INIT_AUDIO)) {
+        if (!snesrecomp_sdl_init(SDL_INIT_AUDIO)) {
+            fprintf(stderr, "[SFX Jukebox] SDL_INIT_AUDIO failed: %s\n", SDL_GetError());
+            return false;
+        }
+    }
+
+#if SNESRECOMP_SDL3
+    if (s_sfx_stream) return true;
+    SDL_AudioSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.freq = s_sfx_out_freq;
+    spec.format = SDL_AUDIO_S16;
+    spec.channels = 2;
+    s_sfx_stream = SDL_OpenAudioDeviceStream(
+        SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, SfxAudioStreamCallback, NULL);
+    if (!s_sfx_stream) {
+        fprintf(stderr, "[SFX Jukebox] SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
+        return false;
+    }
+    SDL_ResumeAudioStreamDevice(s_sfx_stream);
+    return true;
+#else
+    if (s_sfx_dev != 0) return true;
+    SDL_AudioSpec want, have;
+    memset(&want, 0, sizeof(want));
+    want.freq = 48000;
+    want.format = AUDIO_S16;
+    want.channels = 2;
+    want.samples = 512;
+    want.callback = SfxAudioCallback;
+    s_sfx_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (s_sfx_dev == 0) {
+        fprintf(stderr, "[SFX Jukebox] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
+        return false;
+    }
+    s_sfx_out_freq = have.freq > 0 ? have.freq : 48000;
+    SDL_PauseAudioDevice(s_sfx_dev, 0);
+    return true;
+#endif
+}
+
+static int SfxPlay(const char *wav_path)
+{
+    if (!wav_path || !wav_path[0]) return 0;
+
+    FILE *f = fopen(wav_path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 44L || sz > 32L * 1024L * 1024L) {
+        fclose(f);
+        return 0;
+    }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        return 0;
+    }
+    size_t rd = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (rd != (size_t)sz) {
+        free(buf);
+        return 0;
+    }
+
+    int16_t *pcm = NULL;
+    uint32_t frames = 0;
+    uint32_t rate = 32040;
+    bool ok = SfxLoadWavBuffer(buf, (size_t)sz, &pcm, &frames, &rate);
+    free(buf);
+    if (!ok) return 0;
+
+    if (!SfxEnsureAudioOpen()) {
+        free(pcm);
+        return 0;
+    }
+
+    SfxLock();
+    free(s_sfx_pcm);
+    s_sfx_pcm = pcm;
+    s_sfx_total_frames = frames;
+    s_sfx_sample_rate = rate;
+    s_sfx_pos = 0.0;
+    s_sfx_fade_total_samples = 0;
+    s_sfx_fade_pos_samples = 0;
+    s_sfx_state = SPC_STATE_PLAYING;
+    SfxUnlock();
+
+    return 1;
+}
+
+static void SfxStop(void)
+{
+    SfxLock();
+    s_sfx_state = SPC_STATE_STOPPED;
+    s_sfx_pos = 0.0;
+    s_sfx_fade_total_samples = 0;
+    s_sfx_fade_pos_samples = 0;
+    SfxUnlock();
+}
+
+static void SfxSetPaused(int paused)
+{
+    SfxLock();
+    if (paused && s_sfx_state == SPC_STATE_PLAYING) {
+        s_sfx_state = SPC_STATE_PAUSED;
+    } else if (!paused && s_sfx_state == SPC_STATE_PAUSED) {
+        s_sfx_state = SPC_STATE_PLAYING;
+    }
+    SfxUnlock();
+}
+
+static void SfxSetVolume(float volume)
+{
+    if (volume < 0.0f) volume = 0.0f;
+    if (volume > 1.0f) volume = 1.0f;
+    SfxLock();
+    s_sfx_volume = volume;
+    SfxUnlock();
+}
+
+static int SfxGetState(void)
+{
+    SfxLock();
+    int st = s_sfx_state;
+    SfxUnlock();
+    return st;
+}
+
+static void SfxBeginFadeout(int duration_ms)
+{
+    if (duration_ms <= 0) duration_ms = 500;
+    SfxLock();
+    if (s_sfx_state == SPC_STATE_PLAYING) {
+        s_sfx_fade_total_samples = (uint32_t)((uint64_t)duration_ms * (uint64_t)s_sfx_out_freq / 1000u);
+        if (s_sfx_fade_total_samples == 0) s_sfx_fade_total_samples = 1;
+        s_sfx_fade_pos_samples = 0;
+        s_sfx_state = SPC_STATE_FADING;
+    } else if (s_sfx_state != SPC_STATE_FADING) {
+        s_sfx_state = SPC_STATE_STOPPED;
+    }
+    SfxUnlock();
+}
+
+static int SfxIsFading(void)
+{
+    SfxLock();
+    int fading = (s_sfx_state == SPC_STATE_FADING) ? 1 : 0;
+    SfxUnlock();
+    return fading;
+}
+
+static void SfxShutdown(void)
+{
+    SfxLock();
+    s_sfx_state = SPC_STATE_STOPPED;
+    s_sfx_pos = 0.0;
+    s_sfx_fade_total_samples = 0;
+    s_sfx_fade_pos_samples = 0;
+    SfxUnlock();
+
+#if SNESRECOMP_SDL3
+    if (s_sfx_stream) {
+        SDL_DestroyAudioStream(s_sfx_stream);
+        s_sfx_stream = NULL;
+    }
+#else
+    if (s_sfx_dev != 0) {
+        SDL_CloseAudioDevice(s_sfx_dev);
+        s_sfx_dev = 0;
+    }
+#endif
+
+    SfxLock();
+    free(s_sfx_pcm);
+    s_sfx_pcm = NULL;
+    s_sfx_total_frames = 0;
+    free(s_sfx_mix_buf);
+    s_sfx_mix_buf = NULL;
+    s_sfx_mix_cap = 0;
+    SfxUnlock();
+
+    if (s_sfx_mutex) {
+        SDL_DestroyMutex(s_sfx_mutex);
+        s_sfx_mutex = NULL;
+    }
+}
+
 void SoeRegisterLauncherSpcJukebox(void)
 {
     RecompLauncherSpcPlayer player;
@@ -436,6 +845,18 @@ void SoeRegisterLauncherSpcJukebox(void)
     player.is_fading = JbIsFading;
     player.shutdown = JbShutdown;
     recomp_launcher_set_spc_player(&player);
+
+    RecompLauncherSfxPlayer sfx_player;
+    memset(&sfx_player, 0, sizeof(sfx_player));
+    sfx_player.play = SfxPlay;
+    sfx_player.stop = SfxStop;
+    sfx_player.set_paused = SfxSetPaused;
+    sfx_player.set_volume = SfxSetVolume;
+    sfx_player.get_state = SfxGetState;
+    sfx_player.begin_fadeout = SfxBeginFadeout;
+    sfx_player.is_fading = SfxIsFading;
+    sfx_player.shutdown = SfxShutdown;
+    recomp_launcher_set_sfx_player(&sfx_player);
 }
 
 #endif /* RECOMP_LAUNCHER */

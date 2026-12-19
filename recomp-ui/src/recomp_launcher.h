@@ -2570,6 +2570,10 @@ typedef struct RecompLauncherSpcPlayer {
 void recomp_launcher_set_spc_player(const RecompLauncherSpcPlayer* player);
 const RecompLauncherSpcPlayer* recomp_launcher_get_spc_player(void);
 
+typedef RecompLauncherSpcPlayer RecompLauncherSfxPlayer;
+void recomp_launcher_set_sfx_player(const RecompLauncherSfxPlayer* player);
+const RecompLauncherSfxPlayer* recomp_launcher_get_sfx_player(void);
+
 #ifdef __cplusplus
 }
 #endif

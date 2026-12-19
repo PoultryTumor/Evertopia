@@ -15,8 +15,23 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ---
 
-
 ## What's New
+
+### v1.2.3
+- **Interactive Launcher Map Viewer (`Extract/MAPS/*.png`):**
+  - Added a **Map Viewer** icon button right beside the folder icon next to **Extract Maps to (.PNG)** in the launcher (`soe_map_viewer.hpp`). Opens a dedicated Map Viewer window (prompting to extract maps first if `Extract/MAPS/` is empty).
+  - Browse all extracted maps (plus the Mode 7 overworld) with `< Back` / `Next >` buttons, **Left / Right arrow keys**, or the quick-jump map selector, with zoom (`Fit`, `1:1`, scroll wheel) and click-drag panning.
+  - Displays Map `#` (dec/hex), Map Name (with `Configs/map_names.txt` support), Region/Era, Map Size (in 16×16 tiles and pixels), live cursor tile coordinates, and a sidebar summary of exits, sniff targets, and gourds.
+  - Includes display-only colored transparent overlay checkboxes (never modifying the extracted `.png` files): **Exit Tiles** (cyan, parsed from ROM `Opcode 0x22` step-on & door triggers), **Sniff Targets** (gold, all 592 dog sniffing spots parsed from ROM `A3 39` triggers with exact ingredient names), **Gourds & Chests** (emerald, `A3 3A` treasures & currency), and an optional **16×16 Tile Grid**.
+  - Hovering any colored overlay square pops up the destination room/spawn tile (clicking an exit jumps directly to that map) or the buried sniff ingredient / gourd treasure.
+- **Launcher SFX Jukebox (`Extract/SFX/*.wav`):**
+  - Added an **SFX Jukebox** button immediately to the right of **SPC Jukebox** in the launcher top bar, backed by an independent SDL3/SDL2 WAV player (`RecompLauncherSfxPlayer` in `spc_jukebox.c`) so sound effects can be previewed cleanly alongside or independently of SPC music.
+  - Matches the **SPC Jukebox** layout and controls: status header (`Playing` / `Paused` / `Stopped`), `|<` / `Play` (`Pause` / `Resume`) / `Stop` / `>|` transport buttons, `0–100%` volume slider, scrollable SFX list (`sfx_00`..`sfx_45`), smooth fadeout on game launch, and clean shutdown on exit.
+- **Empty-Folder Extraction Prompts for SFX & SPC Jukeboxes:**
+  - Clicking **SFX Jukebox** or **SPC Jukebox** now re-scans `Extract/SFX/` or `Extract/SPC/` live. If the folder is empty, a modal dialog informs the user that files must be extracted first before playback, with **Extract** highlighted and focused on the left and **Cancel** on the right, automatically opening the jukebox once extraction completes.
+- **Visible App Version in Help Tab & Launcher Titlebar:**
+  - Added dynamic `Evertopia - v<VERSION>` (`SNES_GAME_VERSION`) display to the in-game **Help** tab (both compact and full-size menu fonts in `slide_menu.c`) and the launcher window titlebar (`main.c`).
+- **All Platforms Updated (`v1.2.3`):** Rebuilt and published Linux x64 Setup Pack, Android arm64 APK (`versionCode 10203`), and Windows x64 Setup Pack.
 
 ### v1.2.2
 - **Fixed Black Screen After Mode 7 Debug Flight Landing & Cutscenes:**

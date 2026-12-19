@@ -276,7 +276,7 @@ static const SnesDesktopHostGame kGameHost = {
     /* ── Identity ─────────────────────────────────────────────────────────── */
     .display_name             = "Secret of Evermore",
     .window_title             = "Secret of Evermore (Evertopia)",
-    .launcher_title           = "Secret of Evermore - Launcher",
+    .launcher_title           = "Evertopia - v" SNES_GAME_VERSION,
     .region                   = SNESRECOMP_ROM_REGION,
     .rom_file                 = SNESRECOMP_ROM_FILE,
     .expected_sha256_hex      = SNESRECOMP_ROM_EXPECTED_SHA256,
