@@ -218,12 +218,8 @@ int recomp_launcher_run_window(const char* window_title,
 
     launcher_boot_timing_mark("rui:run_window:enter");
 
-    enum { LNG_DEFAULT_WINDOW_WIDTH = 1080, LNG_DEFAULT_WINDOW_HEIGHT = 850 };
-    char window_size_path[1024] = {0};
+    enum { LNG_DEFAULT_WINDOW_WIDTH = 918, LNG_DEFAULT_WINDOW_HEIGHT = 876 };
     int window_width = LNG_DEFAULT_WINDOW_WIDTH, window_height = LNG_DEFAULT_WINDOW_HEIGHT;
-    if (game && launcher_window_size_path(game->config_path, window_size_path,
-                                          sizeof(window_size_path)))
-        launcher_window_size_load(window_size_path, &window_width, &window_height);
     LauncherPlatform plat = {0};
     if (!launcher_platform_open(&plat, window_title ? window_title : "Launcher",
                                 window_width, window_height)) {
@@ -256,13 +252,6 @@ int recomp_launcher_run_window(const char* window_title,
 
     LngAction act = launcher_backend_run(&plat, &model, &theme);
 
-#if !defined(__ANDROID__)
-    {
-        const int save_w = plat.restored_logical_w > 0 ? plat.restored_logical_w : plat.logical_w;
-        const int save_h = plat.restored_logical_h > 0 ? plat.restored_logical_h : plat.logical_h;
-        launcher_window_size_save(window_size_path, save_w, save_h);
-    }
-#endif
     launcher_platform_close(&plat);
     launcher_boot_timing_mark("rui:platform_closed");
     /* A verified regional handoff must not persist the foreign disc or any

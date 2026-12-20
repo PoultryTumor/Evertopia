@@ -16970,7 +16970,6 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
     draw_setup_wizard_modal(m, th);
     draw_map_export_modal(m, th);
     soe_map_viewer::draw_extract_prompt_modal(m, th, 1.0f, start_map_export);
-    soe_map_viewer::draw_viewer_window(m, th, 1.0f);
     draw_music_export_confirm_modal(m, th);
     draw_music_export_modal(m, th);
     draw_sfx_export_confirm_modal(m, th);
@@ -17620,6 +17619,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
 
         SDL_Event ev;
         if (SDL_WaitEventTimeout(&ev, 16)) do {
+            if (soe_map_viewer::handle_sdl_event(ev)) continue;
             /* Window coordinates -> logical units, before anything reads the
              * event. No-op unless the platform layer synthesized the split. */
             scale_mouse_event(ev, p->input_scale);
@@ -17853,6 +17853,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
         // remaining reads and debug commands have released the provider.
         launcher_model_start_pending_mod_import(m);
         launcher_platform_present(p);
+        soe_map_viewer::render_native_window(p, m, *th, font_path.c_str());
         if (!launch_commit.job.pending()) card_manager_ui::process_picker();
         if (card_manager_ui::exit_ready) p->should_quit = true;
         if (!first_present_marked) {
@@ -17907,7 +17908,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
         glDeleteTextures(1, &s_modal_blur_tex);
         s_modal_blur_tex = 0;
     }
-    soe_map_viewer::shutdown();
+    soe_map_viewer::shutdown(p);
     card_manager_ui::shutdown();
     launcher_input_shutdown();
     launcher_boot_timing_mark("rui:input_closed");

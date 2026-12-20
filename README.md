@@ -17,6 +17,14 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+### v1.2.4
+- **Standalone Pop-Out Map Viewer Window:**
+  - Upgraded the launcher **Map Viewer** (`soe_map_viewer.hpp`) from an in-launcher modal into its own dedicated, resizable native OS window with an independent OpenGL/ImGui context (`"Evertopia Map Viewer"`), opening at double the launcher size (automatically clamped to fit your monitor) so maps have full breathing room while leaving the launcher independent.
+  - Polished the Map Viewer sidebar (`345px` wide): fixed `Fit` / `1:1` / `-` / `+` button sizing and alignment, centered the keyboard/mouse hint above `Close`, and removed the redundant outer sidebar scrollbar so only the inner exits/sniff/gourds list scrolls when needed.
+- **Locked Default Launcher Window Geometry:**
+  - Locked the launcher window to its clean `918 × 876` default geometry (non-resizable) across SDL3 and SDL2.
+- **Desktop Platforms Updated (`v1.2.4`):** Rebuilt and published Linux x64 and Windows x64 Setup Packs.
+
 ### v1.2.3
 - **Interactive Launcher Map Viewer (`Extract/MAPS/*.png`):**
   - Added a **Map Viewer** icon button right beside the folder icon next to **Extract Maps to (.PNG)** in the launcher (`soe_map_viewer.hpp`). Opens a dedicated Map Viewer window (prompting to extract maps first if `Extract/MAPS/` is empty).

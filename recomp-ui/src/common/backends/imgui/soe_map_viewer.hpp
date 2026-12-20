@@ -14,7 +14,15 @@
 #include "imgui.h"
 #include "launcher_gl.h"
 #include "launcher_model.h"
+#include "launcher_platform.h"
+#include "launcher_sdlcompat.h"
 #include "launcher_theme.h"
+#if defined(LNG_SDL3)
+  #include "imgui_impl_sdl3.h"
+#else
+  #include "imgui_impl_sdl2.h"
+#endif
+#include "imgui_impl_opengl3.h"
 
 #include <algorithm>
 #include <cmath>
@@ -77,8 +85,15 @@ struct MapFileEntry {
 struct ViewerState {
     bool open = false;
     bool open_req = false;
+    bool close_requested = false;
     bool prompt_extract_open = false;
     bool open_after_extract = false;
+
+    // Dedicated native OS window + OpenGL + ImGui context (separate from launcher)
+    SDL_Window* win = nullptr;
+    SDL_GLContext gl = nullptr;
+    SDL_WindowID win_id = 0;
+    ImGuiContext* ctx = nullptr;
 
     std::vector<MapFileEntry> entries;
     bool entries_scanned = false;
@@ -614,7 +629,12 @@ inline void parse_rom_maps(const char* rom_path) {
 
 inline void free_texture() {
     ViewerState& st = state();
-    launcher_texture_free(&st.tex);
+    if (st.tex.id != 0) {
+        if (st.win && st.gl) {
+            SDL_GL_MakeCurrent(st.win, st.gl);
+        }
+        launcher_texture_free(&st.tex);
+    }
     st.loaded_idx = -1;
 }
 
@@ -722,6 +742,10 @@ inline void ensure_current_texture() {
 
 inline void request_open(LauncherModel* m) {
     ViewerState& st = state();
+    if (st.win) {
+        SDL_RaiseWindow(st.win);
+        return;
+    }
     refresh_entries();
     const char* eff_rom = m ? launcher_model_effective_rom_path(m) : nullptr;
     parse_rom_maps(eff_rom);
@@ -730,7 +754,225 @@ inline void request_open(LauncherModel* m) {
     } else {
         st.open = true;
         st.open_req = true;
+        st.close_requested = false;
     }
+}
+
+inline bool is_window_open() {
+    return state().win != nullptr;
+}
+
+inline SDL_WindowID get_event_window_id(const SDL_Event& ev) {
+#if defined(LNG_SDL3)
+    if (ev.type >= SDL_EVENT_WINDOW_FIRST && ev.type <= SDL_EVENT_WINDOW_LAST) {
+        return ev.window.windowID;
+    }
+    switch (ev.type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:          return ev.key.windowID;
+    case SDL_EVENT_TEXT_INPUT:
+    case SDL_EVENT_TEXT_EDITING:    return ev.text.windowID;
+    case SDL_EVENT_MOUSE_MOTION:    return ev.motion.windowID;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: return ev.button.windowID;
+    case SDL_EVENT_MOUSE_WHEEL:     return ev.wheel.windowID;
+    default:                        return 0;
+    }
+#else
+    switch (ev.type) {
+    case SDL_WINDOWEVENT:           return ev.window.windowID;
+    case SDL_KEYDOWN:
+    case SDL_KEYUP:                 return ev.key.windowID;
+    case SDL_TEXTINPUT:
+    case SDL_TEXTEDITING:           return ev.text.windowID;
+    case SDL_MOUSEMOTION:           return ev.motion.windowID;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:         return ev.button.windowID;
+    case SDL_MOUSEWHEEL:            return ev.wheel.windowID;
+    default:                        return 0;
+    }
+#endif
+}
+
+inline bool handle_sdl_event(const SDL_Event& ev) {
+    ViewerState& st = state();
+    if (!st.win || !st.ctx) return false;
+    const SDL_WindowID wid = get_event_window_id(ev);
+    if (wid == 0 || wid != st.win_id) return false;
+
+#if defined(LNG_SDL3)
+    if (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+        st.close_requested = true;
+        return true;
+    }
+#else
+    if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE) {
+        st.close_requested = true;
+        return true;
+    }
+#endif
+
+    ImGuiContext* prev_ctx = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(st.ctx);
+#if defined(LNG_SDL3)
+    ImGui_ImplSDL3_ProcessEvent(&ev);
+#else
+    ImGui_ImplSDL2_ProcessEvent(&ev);
+#endif
+    ImGui::SetCurrentContext(prev_ctx);
+    return true;
+}
+
+inline void close_native_window(LauncherPlatform* p) {
+    ViewerState& st = state();
+    if (!st.win && !st.gl && !st.ctx) {
+        st.open = false;
+        st.open_req = false;
+        st.close_requested = false;
+        return;
+    }
+
+    ImGuiContext* prev_ctx = ImGui::GetCurrentContext();
+    if (st.win && st.gl) {
+        SDL_GL_MakeCurrent(st.win, st.gl);
+    }
+    if (st.ctx) {
+        ImGui::SetCurrentContext(st.ctx);
+        launcher_texture_free(&st.tex);
+        st.loaded_idx = -1;
+        ImGui_ImplOpenGL3_Shutdown();
+#if defined(LNG_SDL3)
+        ImGui_ImplSDL3_Shutdown();
+#else
+        ImGui_ImplSDL2_Shutdown();
+#endif
+        ImGui::DestroyContext(st.ctx);
+        st.ctx = nullptr;
+    }
+    if (st.gl) {
+#if defined(LNG_SDL3)
+        SDL_GL_DestroyContext(st.gl);
+#else
+        SDL_GL_DeleteContext(st.gl);
+#endif
+        st.gl = nullptr;
+    }
+    if (st.win) {
+        SDL_DestroyWindow(st.win);
+        st.win = nullptr;
+    }
+    st.win_id = 0;
+    st.open = false;
+    st.open_req = false;
+    st.close_requested = false;
+
+    ImGui::SetCurrentContext(prev_ctx);
+    if (p && p->window && p->gl) {
+        SDL_GL_MakeCurrent(p->window, p->gl);
+    }
+}
+
+inline bool open_native_window(LauncherPlatform* p, const LauncherTheme& th, const char* font_path) {
+    ViewerState& st = state();
+    if (st.win) {
+        SDL_RaiseWindow(st.win);
+        return true;
+    }
+    if (!p || !p->window || !p->gl) return false;
+
+    ImGuiContext* prev_ctx = ImGui::GetCurrentContext();
+    const ImGuiStyle launcher_style = ImGui::GetStyle();
+
+    // Double the current launcher geometry, clamped to 92% of the usable display bounds
+    int base_w = (p->logical_w > 0) ? p->logical_w : 918;
+    int base_h = (p->logical_h > 0) ? p->logical_h : 876;
+    int want_w = base_w * 2;
+    int want_h = base_h * 2;
+
+    SDL_Rect usable{};
+#if defined(LNG_SDL3)
+    SDL_DisplayID did = SDL_GetDisplayForWindow(p->window);
+    if (!did) did = SDL_GetPrimaryDisplay();
+    if (did && SDL_GetDisplayUsableBounds(did, &usable) && usable.w > 320 && usable.h > 240) {
+        int max_w = (int)(usable.w * 0.92f);
+        int max_h = (int)(usable.h * 0.90f);
+        if (want_w > max_w) want_w = max_w;
+        if (want_h > max_h) want_h = max_h;
+    }
+    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+    if (std::getenv("LNG_SCRIPT") && std::getenv("LNG_TEST_HIDDEN")) {
+        flags |= SDL_WINDOW_HIDDEN;
+    }
+    st.win = SDL_CreateWindow("Evertopia Map Viewer", want_w, want_h, flags);
+    if (st.win) {
+        SDL_SetWindowPosition(st.win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        SDL_SetWindowMinimumSize(st.win, 680, 460);
+    }
+#else
+    int di = SDL_GetWindowDisplayIndex(p->window);
+    if (di < 0) di = 0;
+    if (SDL_GetDisplayUsableBounds(di, &usable) == 0 && usable.w > 320 && usable.h > 240) {
+        int max_w = (int)(usable.w * 0.92f);
+        int max_h = (int)(usable.h * 0.90f);
+        if (want_w > max_w) want_w = max_w;
+        if (want_h > max_h) want_h = max_h;
+    }
+    Uint32 flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    if (std::getenv("LNG_SCRIPT") && std::getenv("LNG_TEST_HIDDEN")) {
+        flags |= SDL_WINDOW_HIDDEN;
+    }
+    st.win = SDL_CreateWindow("Evertopia Map Viewer",
+                              SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                              want_w, want_h, flags);
+    if (st.win) {
+        SDL_SetWindowMinimumSize(st.win, 680, 460);
+    }
+#endif
+
+    if (!st.win) {
+        st.open = false;
+        st.open_req = false;
+        return false;
+    }
+
+    st.gl = SDL_GL_CreateContext(st.win);
+    if (!st.gl) {
+        SDL_DestroyWindow(st.win);
+        st.win = nullptr;
+        st.open = false;
+        st.open_req = false;
+        return false;
+    }
+    st.win_id = SDL_GetWindowID(st.win);
+
+    SDL_GL_MakeCurrent(st.win, st.gl);
+    // Do not block on vsync in the secondary window — the launcher window already paces the loop.
+    SDL_GL_SetSwapInterval(0);
+
+    st.ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(st.ctx);
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGui::GetStyle() = launcher_style;
+
+    if (font_path && font_path[0]) {
+        io.Fonts->AddFontFromFileTTF(font_path, 16.0f);
+    }
+    io.Fonts->Build();
+
+#if defined(LNG_SDL3)
+    ImGui_ImplSDL3_InitForOpenGL(st.win, st.gl);
+#else
+    ImGui_ImplSDL2_InitForOpenGL(st.win, st.gl);
+#endif
+    ImGui_ImplOpenGL3_Init("#version 150");
+
+    // Restore launcher ImGui + GL context
+    ImGui::SetCurrentContext(prev_ctx);
+    SDL_GL_MakeCurrent(p->window, p->gl);
+    (void)th;
+    return true;
 }
 
 inline void on_map_export_finished(LauncherModel* m) {
@@ -857,53 +1099,39 @@ inline void draw_extract_prompt_modal(LauncherModel* m, const LauncherTheme& th,
     ImGui::EndPopup();
 }
 
-inline void draw_viewer_window(LauncherModel* m, const LauncherTheme& th, float scale) {
+inline void draw_viewer_contents(LauncherModel* m, const LauncherTheme& th, float scale) {
     ViewerState& st = state();
-    if (!st.open) return;
-
     auto px_s = [&](float v) { return std::round(v * scale); };
     auto col_v = [](const LngColor& c) { return ImVec4(c.r, c.g, c.b, c.a); };
 
-    static const char* kPopup = "Evertopia Map Viewer";
-    if (st.open_req) {
-        ImGui::OpenPopup(kPopup);
-        st.open_req = false;
-    }
-
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
-    const ImVec2 win_size(std::max(px_s(680.0f), disp.x * 0.92f),
-                          std::max(px_s(460.0f), disp.y * 0.90f));
-    ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f),
-                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(win_size, ImGuiCond_Appearing);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(px_s(620.0f), px_s(400.0f)),
-                                        ImVec2(disp.x - px_s(16.0f), disp.y - px_s(16.0f)));
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(disp, ImGuiCond_Always);
 
-    bool visible = true;
-    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar;
-    if (!ImGui::BeginPopupModal(kPopup, &visible, flags)) {
-        if (!visible) {
-            st.open = false;
-            free_texture();
-        }
-        return;
-    }
-    if (!visible || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
-        st.open = false;
-        free_texture();
-        ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoSavedSettings;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px_s(12.0f), px_s(12.0f)));
+    ImGui::Begin("##evertopia_map_viewer_root", nullptr, flags);
+    ImGui::PopStyleVar(3);
+
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        st.close_requested = true;
+        ImGui::End();
         return;
     }
 
     if (st.entries.empty()) {
         ImGui::TextDisabled("No extracted map PNGs found in Extract/MAPS/.");
         if (ImGui::Button("Close")) {
-            st.open = false;
-            free_texture();
-            ImGui::CloseCurrentPopup();
+            st.close_requested = true;
         }
-        ImGui::EndPopup();
+        ImGui::End();
         return;
     }
 
@@ -934,7 +1162,7 @@ inline void draw_viewer_window(LauncherModel* m, const LauncherTheme& th, float 
 
     const float avail_w = ImGui::GetContentRegionAvail().x;
     const float avail_h = ImGui::GetContentRegionAvail().y;
-    const float sidebar_w = std::min(px_s(300.0f), std::max(px_s(240.0f), avail_w * 0.28f));
+    const float sidebar_w = std::min(px_s(345.0f), std::max(px_s(290.0f), avail_w * 0.28f));
     const float gap = px_s(10.0f);
     const float canvas_w = std::max(px_s(200.0f), avail_w - sidebar_w - gap);
 
@@ -1167,7 +1395,8 @@ inline void draw_viewer_window(LauncherModel* m, const LauncherTheme& th, float 
     // ── RIGHT: Controls, Map Info & Overlay Checkboxes ────────────────────────
     ImGui::SameLine(0.0f, gap);
     ImGui::BeginChild("##map_viewer_sidebar", ImVec2(sidebar_w, avail_h),
-                      ImGuiChildFlags_Borders, ImGuiWindowFlags_None);
+                      ImGuiChildFlags_Borders,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
     // 1. Navigation: < Back | Next >
     const float nav_gap = px_s(6.0f);
@@ -1283,36 +1512,42 @@ inline void draw_viewer_window(LauncherModel* m, const LauncherTheme& th, float 
     // 4. Zoom Controls
     ImGui::TextColored(col_v(th.accent), "VIEW  (%.0f%%)", st.zoom * 100.0f);
     ImGui::Spacing();
-    const float zgap = px_s(4.0f);
-    const float zw = (ImGui::GetContentRegionAvail().x - zgap * 3.0f) * 0.25f;
-    if (ImGui::Button("Fit", ImVec2(zw, px_s(26.0f)))) {
+    const float zgap = px_s(6.0f);
+    const float zw = std::floor((ImGui::GetContentRegionAvail().x - zgap * 3.0f) * 0.25f);
+    const float zh = std::max(px_s(30.0f), ImGui::GetFrameHeight() + px_s(4.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px_s(2.0f), px_s(4.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.5f, 0.5f));
+    if (ImGui::Button("Fit", ImVec2(zw, zh))) {
         st.fit_mode = true;
         st.pan = ImVec2(0.0f, 0.0f);
     }
     ImGui::SameLine(0.0f, zgap);
-    if (ImGui::Button("1:1", ImVec2(zw, px_s(26.0f)))) {
+    if (ImGui::Button("1:1", ImVec2(zw, zh))) {
         st.fit_mode = false;
         st.zoom = 1.0f;
         st.pan = ImVec2(0.0f, 0.0f);
     }
     ImGui::SameLine(0.0f, zgap);
-    if (ImGui::Button("-", ImVec2(zw, px_s(26.0f)))) {
+    if (ImGui::Button("-", ImVec2(zw, zh))) {
         st.fit_mode = false;
         st.zoom = std::max(0.15f, st.zoom / 1.25f);
     }
     ImGui::SameLine(0.0f, zgap);
-    if (ImGui::Button("+", ImVec2(zw, px_s(26.0f)))) {
+    if (ImGui::Button("+", ImVec2(zw, zh))) {
         st.fit_mode = false;
         st.zoom = std::min(8.0f, st.zoom * 1.25f);
     }
+    ImGui::PopStyleVar(2);
 
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
 
     // 5. Scrollable Exits & Sniff Summary for the current map
-    const float footer_h = px_s(56.0f);
-    const float list_h = std::max(px_s(60.0f), ImGui::GetContentRegionAvail().y - footer_h);
+    const float close_h = px_s(30.0f);
+    const float hint_h = ImGui::GetTextLineHeightWithSpacing();
+    const float footer_h = hint_h + close_h + ImGui::GetStyle().ItemSpacing.y * 3.0f + px_s(4.0f);
+    const float list_h = std::max(px_s(48.0f), ImGui::GetContentRegionAvail().y - footer_h);
     ImGui::BeginChild("##map_items_summary", ImVec2(0.0f, list_h), ImGuiChildFlags_None);
     if (meta && (!meta->exits.empty() || !meta->sniffs.empty() || !meta->gourds.empty())) {
         if (!meta->exits.empty()) {
@@ -1368,11 +1603,17 @@ inline void draw_viewer_window(LauncherModel* m, const LauncherTheme& th, float 
 
     // Footer controls hint & Close button
     ImGui::Separator();
-    ImGui::TextDisabled("Arrows: Prev/Next | Wheel: Zoom | Drag: Pan");
-    if (ImGui::Button("Close", ImVec2(ImGui::GetContentRegionAvail().x, px_s(28.0f)))) {
-        st.open = false;
-        free_texture();
-        ImGui::CloseCurrentPopup();
+    {
+        const char* hint = "Arrows: Prev/Next  |  Wheel: Zoom  |  Drag: Pan";
+        float hw = ImGui::CalcTextSize(hint).x;
+        float aw = ImGui::GetContentRegionAvail().x;
+        if (hw < aw) {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (aw - hw) * 0.5f);
+        }
+        ImGui::TextDisabled("%s", hint);
+    }
+    if (ImGui::Button("Close", ImVec2(ImGui::GetContentRegionAvail().x, close_h))) {
+        st.close_requested = true;
     }
 
     ImGui::EndChild();
@@ -1382,13 +1623,64 @@ inline void draw_viewer_window(LauncherModel* m, const LauncherTheme& th, float 
         jump_to_map_id(jump_target_map);
     }
 
-    ImGui::EndPopup();
+    ImGui::End();
     (void)m;
 }
 
-inline void shutdown() {
-    free_texture();
-    state().open = false;
+inline void render_native_window(LauncherPlatform* p, LauncherModel* m,
+                                 const LauncherTheme& th, const char* font_path) {
+    ViewerState& st = state();
+    if (st.open_req) {
+        st.open_req = false;
+        if (!open_native_window(p, th, font_path)) {
+            return;
+        }
+    }
+    if (st.close_requested) {
+        close_native_window(p);
+        return;
+    }
+    if (!st.win || !st.gl || !st.ctx) return;
+
+    ImGuiContext* prev_ctx = ImGui::GetCurrentContext();
+    SDL_GL_MakeCurrent(st.win, st.gl);
+    ImGui::SetCurrentContext(st.ctx);
+
+    ImGui_ImplOpenGL3_NewFrame();
+#if defined(LNG_SDL3)
+    ImGui_ImplSDL3_NewFrame();
+#else
+    ImGui_ImplSDL2_NewFrame();
+#endif
+    ImGui::NewFrame();
+
+    draw_viewer_contents(m, th, 1.0f);
+
+    ImGui::Render();
+    int fb_w = 0, fb_h = 0;
+#if defined(LNG_SDL3)
+    SDL_GetWindowSizeInPixels(st.win, &fb_w, &fb_h);
+#else
+    SDL_GL_GetDrawableSize(st.win, &fb_w, &fb_h);
+#endif
+    glViewport(0, 0, fb_w, fb_h);
+    glClearColor(th.background.r, th.background.g, th.background.b, th.background.a);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    SDL_GL_SwapWindow(st.win);
+
+    ImGui::SetCurrentContext(prev_ctx);
+    if (p && p->window && p->gl) {
+        SDL_GL_MakeCurrent(p->window, p->gl);
+    }
+
+    if (st.close_requested) {
+        close_native_window(p);
+    }
+}
+
+inline void shutdown(LauncherPlatform* p = nullptr) {
+    close_native_window(p);
 }
 
 } // namespace soe_map_viewer

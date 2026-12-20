@@ -203,9 +203,7 @@ bool launcher_platform_open(LauncherPlatform* p, const char* title,
     // the live-resize requirement.
     SDL_WindowFlags flags =
         SDL_WINDOW_OPENGL | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-#if !defined(__ANDROID__)
-    flags |= SDL_WINDOW_RESIZABLE;
-#endif
+    /* Launcher geometry is locked at its default size (non-resizable). */
     /* Automated launcher checks (LNG_SCRIPT + LNG_TEST_HIDDEN, as on SDL2)
      * must not steal the user's desktop/focus. */
     if (getenv("LNG_SCRIPT") && getenv("LNG_TEST_HIDDEN")) flags |= SDL_WINDOW_HIDDEN;

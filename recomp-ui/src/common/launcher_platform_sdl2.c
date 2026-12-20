@@ -278,8 +278,6 @@ bool launcher_platform_open(LauncherPlatform* p, const char* title,
     if (test_hidden) window_flags |= SDL_WINDOW_HIDDEN;
 #if defined(__ANDROID__)
     window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_BORDERLESS;
-#else
-    window_flags |= SDL_WINDOW_RESIZABLE;
 #endif
     p->window = SDL_CreateWindow(title ? title : "Launcher",
                                  SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
