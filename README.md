@@ -4,15 +4,15 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 > **Legal Notice:** You must legally own a copy of *Secret of Evermore* (USA). **No ROM data, copyrighted game code, or assets are distributed** in this repository or in any release package. Recompiled game C sources are generated locally on your machine from your own verified ROM dump.
 <p align="center">
-  <img width="440" alt="Screenshot 2026-12-21 22-37-39 000" src="https://github.com/user-attachments/assets/38f5f0e4-b4c7-4ca6-b86f-840cc3b9c773" />
-  <img width="440" alt="Screenshot from 2026-12-12 15-15-27" src="https://github.com/user-attachments/assets/6fb6b782-e98c-4c0a-b84d-f88227556920" />
-  <img width="440" alt="Screenshot from 2026-12-11 21-54-08" src="https://github.com/user-attachments/assets/8aaa8bb1-090f-4bc1-9b85-5935a36b1e83" />
-  <img width="440" alt="Screenshot 2026-12-21 22-51-21 750" src="https://github.com/user-attachments/assets/ac8d3c34-d0f8-4f02-9eb0-0c71a6e70b5f" />
-  <img width="440" alt="Screenshot 2026-12-21 22-46-18 902" src="https://github.com/user-attachments/assets/8dd4ad8f-ac42-4b9d-aa09-2129f7bae310" />
-  <img width="440" alt="Screenshot 2026-12-21 22-33-10 905" src="https://github.com/user-attachments/assets/06e4359b-3c1c-4ca5-82fe-3cf802fd30b1" />
-  <img width="440" alt="Screenshot 2026-12-21 22-43-50 184" src="https://github.com/user-attachments/assets/0b0045aa-64f0-400b-95f9-c590399ac4d6" />
-  <img width="440" alt="Screenshot 2026-12-21 22-39-18 303" src="https://github.com/user-attachments/assets/c09b23cf-8c70-40ef-bbf0-f595d4faac53" />
-  <img width="440" alt="Screenshot 2026-12-21 22-36-20 838" src="https://github.com/user-attachments/assets/c83326b5-4f12-404e-bf72-de079aeb079f" />
+  <img width="220" alt="Screenshot 2026-12-21 22-37-39 000" src="https://github.com/user-attachments/assets/38f5f0e4-b4c7-4ca6-b86f-840cc3b9c773" />
+  <img width="220" alt="Screenshot from 2026-12-12 15-15-27" src="https://github.com/user-attachments/assets/6fb6b782-e98c-4c0a-b84d-f88227556920" />
+  <img width="220" alt="Screenshot from 2026-12-11 21-54-08" src="https://github.com/user-attachments/assets/8aaa8bb1-090f-4bc1-9b85-5935a36b1e83" />
+  <img width="220" alt="Screenshot 2026-12-21 22-51-21 750" src="https://github.com/user-attachments/assets/ac8d3c34-d0f8-4f02-9eb0-0c71a6e70b5f" />
+  <img width="220" alt="Screenshot 2026-12-21 22-46-18 902" src="https://github.com/user-attachments/assets/8dd4ad8f-ac42-4b9d-aa09-2129f7bae310" />
+  <img width="220" alt="Screenshot 2026-12-21 22-33-10 905" src="https://github.com/user-attachments/assets/06e4359b-3c1c-4ca5-82fe-3cf802fd30b1" />
+  <img width="220" alt="Screenshot 2026-12-21 22-43-50 184" src="https://github.com/user-attachments/assets/0b0045aa-64f0-400b-95f9-c590399ac4d6" />
+  <img width="220" alt="Screenshot 2026-12-21 22-39-18 303" src="https://github.com/user-attachments/assets/c09b23cf-8c70-40ef-bbf0-f595d4faac53" />
+  <img width="220" alt="Screenshot 2026-12-21 22-36-20 838" src="https://github.com/user-attachments/assets/c83326b5-4f12-404e-bf72-de079aeb079f" />
 </p>
 
 
