@@ -11,7 +11,6 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
   <img width="220" alt="Screenshot 2026-12-21 22-46-18 902" src="https://github.com/user-attachments/assets/8dd4ad8f-ac42-4b9d-aa09-2129f7bae310" />
   <img width="220" alt="Screenshot 2026-12-21 22-33-10 905" src="https://github.com/user-attachments/assets/06e4359b-3c1c-4ca5-82fe-3cf802fd30b1" />
   <img width="220" alt="Screenshot 2026-12-21 22-43-50 184" src="https://github.com/user-attachments/assets/0b0045aa-64f0-400b-95f9-c590399ac4d6" />
-  <img width="220" alt="Screenshot 2026-12-21 22-39-18 303" src="https://github.com/user-attachments/assets/c09b23cf-8c70-40ef-bbf0-f595d4faac53" />
   <img width="220" alt="Screenshot 2026-12-21 22-36-20 838" src="https://github.com/user-attachments/assets/c83326b5-4f12-404e-bf72-de079aeb079f" />
 </p>
 
