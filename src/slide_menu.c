@@ -32,6 +32,9 @@
 
 #include "slide_menu.h"
 #include "custom_music.h"
+#include "launcher_i18n.h"
+#include "soe_cyrillic_font.h"
+#define SoeTr(s) launcher_i18n_text(s)
 #ifdef __ANDROID__
 #include "android_touch.h"
 #endif
@@ -774,7 +777,6 @@ typedef enum {
 } SoeResetConfirmKind;
 static SoeResetConfirmKind s_reset_confirm = RESET_CONFIRM_NONE;
 static int s_reset_confirm_choice = 1; /* 0 = Yes, 1 = No */
-static int s_hover_load_save_slot = -1; /* Hovered [ Save ] button on Load State cards (0..2, or -1) */
 static int s_tab_selected_row[TAB_COUNT] = {0}; /* Per-tab selected row */
 static int s_dbg_selected_row = 0;
 static bool s_event_filter_installed = false;
@@ -1686,18 +1688,25 @@ static void DrawSemiTransparentRect(uint32_t *dst, int stride, int h_max,
 static int MeasureSmallText(const char *s)
 {
     if (!s) return 0;
+    s = SoeTr(s);
     const uint8_t *rom = (g_snes && g_snes->cart && g_snes->cart->rom &&
                           g_snes->cart->romSize >= 0x041904u)
                          ? g_snes->cart->rom : NULL;
     int cur_x = 0;
     if (s_draw_full_font && rom && rom[0x040000] == 12 && rom[0x040001] == 2) {
         const uint32_t font_widths_base = 0x040C02u;
-        for (; *s; s++) {
-            unsigned char c = (unsigned char)*s;
-            if (c == ' ') {
+        while (*s) {
+            uint32_t cp = SoeUtf8Next(&s);
+            if (cp == ' ') {
                 cur_x += 4;
                 continue;
             }
+            if (cp >= 0x80u) {
+                const SoeCyrGlyph *cg = SoeCyrLookup(cp);
+                cur_x += (cg ? (int)cg->width : 4) + 1;
+                continue;
+            }
+            unsigned char c = (unsigned char)cp;
             if (c < 0x21 || c > 0x7E) c = '?';
             uint32_t idx = (uint32_t)(c - 0x20u);
             int w_ch = (int)rom[font_widths_base + idx];
@@ -1706,12 +1715,18 @@ static int MeasureSmallText(const char *s)
         }
     } else if (rom && rom[0x040C82] == 12 && rom[0x040C83] == 2) {
         const uint32_t font_widths_base = 0x041884u;
-        for (; *s; s++) {
-            unsigned char c = (unsigned char)*s;
-            if (c == ' ') {
+        while (*s) {
+            uint32_t cp = SoeUtf8Next(&s);
+            if (cp == ' ') {
                 cur_x += 3;
                 continue;
             }
+            if (cp >= 0x80u) {
+                const SoeCyrGlyph *cg = SoeCyrLookup(cp);
+                cur_x += (cg ? (int)cg->width : 4) + 1;
+                continue;
+            }
+            unsigned char c = (unsigned char)cp;
             if (c < 0x21 || c > 0x7E) c = '?';
             uint32_t idx = (uint32_t)(c - 0x20u);
             int w_ch = (int)rom[font_widths_base + idx];
@@ -1719,7 +1734,15 @@ static int MeasureSmallText(const char *s)
             cur_x += w_ch + 1;
         }
     } else {
-        cur_x = (int)strlen(s) * (s_draw_full_font ? 7 : 6);
+        while (*s) {
+            uint32_t cp = SoeUtf8Next(&s);
+            if (cp >= 0x80u) {
+                const SoeCyrGlyph *cg = SoeCyrLookup(cp);
+                cur_x += (cg ? (int)cg->width : 5) + 1;
+            } else {
+                cur_x += (s_draw_full_font ? 7 : 6);
+            }
+        }
     }
     return cur_x;
 }
@@ -1783,6 +1806,7 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
                           int x0, int y0, const char *s, uint32_t col)
 {
     if (!dst || !s || stride <= 0 || h_max <= 0) return;
+    s = SoeTr(s);
 
     const uint8_t *rom = (g_snes && g_snes->cart && g_snes->cart->rom &&
                           g_snes->cart->romSize >= 0x041904u)
@@ -1802,12 +1826,54 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
         bool mirror_hd = (s_hd_ui_main_dst && dst == s_hd_ui_main_dst);
         int cur_x = x0;
 
-        for (; *s; s++) {
-            unsigned char c = (unsigned char)*s;
-            if (c == ' ') {
+        while (*s) {
+            uint32_t cp = SoeUtf8Next(&s);
+            if (cp == ' ') {
                 cur_x += space_adv;
                 continue;
             }
+            if (cp >= 0x80u) {
+                const SoeCyrGlyph *cg = SoeCyrLookup(cp);
+                if (cg) {
+                    int cy_off = use_main ? 1 : 0;
+                    /* Pass 1: 1px drop shadow */
+                    for (int r = 0; r < 8; r++) {
+                        uint8_t bits = cg->rows[r];
+                        if (!bits) continue;
+                        int py = y0 + r + cy_off + 1;
+                        if (py < 0 || py >= h_max) continue;
+                        uint32_t *sh_row = &dst[py * stride];
+                        for (int x = 0; x < (int)cg->width; x++) {
+                            if ((bits & (0x20u >> x)) == 0) continue;
+                            int px = cur_x + x + 1;
+                            if (px >= 0 && px < stride) {
+                                sh_row[px] = shadow_col;
+                                if (mirror_hd) SoeHdUiMirrorPixelOpaque(px, py, shadow_col);
+                            }
+                        }
+                    }
+                    /* Pass 2: Crisp foreground glyph */
+                    for (int r = 0; r < 8; r++) {
+                        uint8_t bits = cg->rows[r];
+                        if (!bits) continue;
+                        int py = y0 + r + cy_off;
+                        if (py < 0 || py >= h_max) continue;
+                        uint32_t *fg_row = &dst[py * stride];
+                        for (int x = 0; x < (int)cg->width; x++) {
+                            if ((bits & (0x20u >> x)) == 0) continue;
+                            int px = cur_x + x;
+                            if (px >= 0 && px < stride) {
+                                fg_row[px] = col;
+                                if (mirror_hd) SoeHdUiMirrorPixelOpaque(px, py, col);
+                            }
+                        }
+                    }
+                    cur_x += (int)cg->width + 1;
+                    continue;
+                }
+                cp = '?';
+            }
+            unsigned char c = (unsigned char)cp;
             if (c < 0x21 || c > 0x7E) c = '?';
 
             uint32_t idx = (uint32_t)(c - 0x20u);
@@ -1860,8 +1926,32 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
     /* Fallback 5x7 bitmap font if ROM is not yet mapped */
     bool mirror_hd = (s_hd_ui_main_dst && dst == s_hd_ui_main_dst);
     int cur_x = x0;
-    for (; *s; s++) {
-        char c = *s;
+    while (*s) {
+        uint32_t cp = SoeUtf8Next(&s);
+        if (cp >= 0x80u) {
+            const SoeCyrGlyph *cg = SoeCyrLookup(cp);
+            if (cg) {
+                for (int y = 0; y < 8; y++) {
+                    uint8_t row = cg->rows[y];
+                    if (!row) continue;
+                    int py = y0 + y;
+                    if (py < 0 || py >= h_max) continue;
+                    uint32_t *dst_row = &dst[py * stride];
+                    for (int x = 0; x < (int)cg->width; x++) {
+                        if ((row & (0x20u >> x)) == 0) continue;
+                        int px = cur_x + x;
+                        if (px >= 0 && px < stride) {
+                            dst_row[px] = col;
+                            if (mirror_hd) SoeHdUiMirrorPixelOpaque(px, py, col);
+                        }
+                    }
+                }
+                cur_x += (int)cg->width + 1;
+                continue;
+            }
+            cp = '?';
+        }
+        char c = (char)cp;
         if (c >= 'a' && c <= 'z') c = (char)(c - 32);
         if (c < 32 || c > 93) c = '?';
         const uint8_t *glyph = kFont5x7[(int)c - 32];
@@ -4780,7 +4870,8 @@ static void DrawSmallTextWrappedCentered(uint32_t *pixels, int stride, int frame
                                          const char *text, uint32_t col)
 {
     if (!text || !text[0] || box_w <= 8 || box_h <= 7) return;
-    char lines[12][64];
+    text = SoeTr(text);
+    char lines[12][160];
     int line_count = 0;
     const int max_line_w = box_w - 4;
     const char *p = text;
@@ -4788,7 +4879,7 @@ static void DrawSmallTextWrappedCentered(uint32_t *pixels, int stride, int frame
         while (*p == ' ') p++;
         if (!*p) break;
 
-        char cur[64];
+        char cur[160];
         cur[0] = '\0';
         size_t cur_len = 0;
         while (*p) {
@@ -4796,7 +4887,7 @@ static void DrawSmallTextWrappedCentered(uint32_t *pixels, int stride, int frame
             while (*p && *p != ' ') p++;
             size_t wlen = (size_t)(p - wstart);
             if (wlen > 0) {
-                char cand[64];
+                char cand[160];
                 if (cur_len == 0) {
                     size_t n = (wlen < sizeof(cand) - 1) ? wlen : sizeof(cand) - 1;
                     memcpy(cand, wstart, n);
@@ -4847,7 +4938,7 @@ static void GetMapBadgeLayout(int frame_w, uint16_t map_id, uint8_t pb_val,
     char local_buf[24];
     char *buf = (out_buf && out_cap > 0) ? out_buf : local_buf;
     size_t cap = (out_buf && out_cap > 0) ? out_cap : sizeof(local_buf);
-    snprintf(buf, cap, "Map %u: [%d]", (unsigned)map_id, (int)pb_val);
+    snprintf(buf, cap, SoeTr("Map %u: [%d]"), (unsigned)map_id, (int)pb_val);
 
     int tw = MeasureSmallText(buf);
     int w = 120;
@@ -9430,26 +9521,13 @@ static void GetGameLoadCardPreviewRect(int card_x, int card_y, int card_w, int c
                                        int *out_x, int *out_y, int *out_w, int *out_h)
 {
     int pad = 2;
-    int footer_h = s_menu_full_font ? 27 : 24;
+    int footer_h = s_menu_full_font ? 13 : 11;
     int prev_h = card_h - pad - footer_h;
     if (prev_h < 20) prev_h = 20;
     if (out_x) *out_x = card_x + pad;
     if (out_y) *out_y = card_y + pad;
     if (out_w) *out_w = card_w - 2 * pad;
     if (out_h) *out_h = prev_h;
-}
-
-static void GetGameLoadCardSaveBtnRect(int card_x, int card_y, int card_w, int card_h,
-                                       int *out_x, int *out_y, int *out_w, int *out_h)
-{
-    int bh = s_menu_full_font ? 12 : 11;
-    int bx = card_x + 4;
-    int bw = card_w - 8;
-    int by = card_y + card_h - bh - 2;
-    if (out_x) *out_x = bx;
-    if (out_y) *out_y = by;
-    if (out_w) *out_w = bw;
-    if (out_h) *out_h = bh;
 }
 
 static void GetVideoTabScrollbarMetrics(int drawer_x, int drawer_w, SoeScrollbarMetrics *out)
@@ -9879,7 +9957,6 @@ int SoeLoadStateSlot(int slot)
 
     snesrecomp_desktop_request_clock_reset();
     s_reset_confirm = RESET_CONFIRM_NONE;
-    s_hover_load_save_slot = -1;
     s_menu_open = false;
     s_anim_x = -GetMenuWidth();
     s_menu_paused = false;
@@ -10082,7 +10159,7 @@ static void GetConfirmDialogLayout(SoeResetConfirmKind kind, int drawer_x, int d
         int slot = (int)(kind - RESET_CONFIRM_SAVE_STATE_1);
         title = "SAVE STATE?";
         snprintf(s_save_confirm_msg, sizeof(s_save_confirm_msg),
-                 SoeStateSlotExists(slot) ? "Overwrite Save Slot %d?" : "Save state to Slot %d?",
+                 SoeStateSlotExists(slot) ? SoeTr("Overwrite Save Slot %d?") : SoeTr("Save state to Slot %d?"),
                  slot + 1);
         msg = s_save_confirm_msg;
     }
@@ -10757,9 +10834,7 @@ static void TriggerDebugAction(int option_index)
 
 typedef enum {
     GAME_CARD_HIT_NONE = 0,
-    GAME_CARD_HIT_LOAD,
-    GAME_CARD_HIT_SAVE_BTN,
-    GAME_CARD_HIT_GUARD
+    GAME_CARD_HIT_LOAD
 } SoeGameCardHitKind;
 
 static SoeGameCardHitKind HitTestGameLoadCard(int fx, int fy, int drawer_w, int *out_slot)
@@ -10773,35 +10848,10 @@ static SoeGameCardHitKind HitTestGameLoadCard(int fx, int fy, int drawer_w, int 
         GetGameLoadCardRect(s, 0, drawer_w, s_game_scroll_y, &cx, &cy, &cw, &ch);
         if (fx >= cx && fx < cx + cw && fy >= cy && fy < cy + ch) {
             if (out_slot) *out_slot = s;
-            int bx, by, bw, bh;
-            GetGameLoadCardSaveBtnRect(cx, cy, cw, ch, &bx, &by, &bw, &bh);
-            if (fx >= bx - 1 && fx < bx + bw + 1 && fy >= by && fy < cy + ch) {
-                return GAME_CARD_HIT_SAVE_BTN;
-            }
-            if (fy >= by - 1) {
-                return GAME_CARD_HIT_GUARD;
-            }
             return GAME_CARD_HIT_LOAD;
         }
     }
     return GAME_CARD_HIT_NONE;
-}
-
-static int HitTestGameLoadCardSaveBtnHover(int fx, int fy, int drawer_w)
-{
-    const int view_top = s_menu_full_font ? 47 : 46;
-    const int view_bot = 183;
-    if (fy < view_top || fy > view_bot) return -1;
-
-    for (int s = 0; s < 3; s++) {
-        int cx, cy, cw, ch, bx, by, bw, bh;
-        GetGameLoadCardRect(s, 0, drawer_w, s_game_scroll_y, &cx, &cy, &cw, &ch);
-        GetGameLoadCardSaveBtnRect(cx, cy, cw, ch, &bx, &by, &bw, &bh);
-        if (fx >= bx && fx < bx + bw && fy >= by && fy < by + bh) {
-            return s;
-        }
-    }
-    return -1;
 }
 
 static int HitTestGameTabRow(int fx, int fy, int drawer_w)
@@ -11059,7 +11109,6 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 if (s_debug_overlay) {
                     s_menu_open = false;
                     s_reset_confirm = RESET_CONFIRM_NONE;
-                    s_hover_load_save_slot = -1;
                     s_map_picker_open = false;
                     SyncDogFormFromRam();
                 } else {
@@ -11474,7 +11523,6 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                                 if ((SoeMenuTab)tab_clicked != s_active_tab) {
                                     s_active_tab = (SoeMenuTab)tab_clicked;
                                     s_sb_dragging = false;
-                                    s_hover_load_save_slot = -1;
                                     SoePlayUiSfx(0);
                                 }
                                 return false;
@@ -11518,22 +11566,6 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                         }
                     }
 
-                    if (s_active_tab == TAB_GAME_OPTIONS) {
-                        int card_slot = -1;
-                        SoeGameCardHitKind card_hit = HitTestGameLoadCard(fx, fy, drawer_w, &card_slot);
-                        if (card_hit == GAME_CARD_HIT_SAVE_BTN && card_slot >= 0 && card_slot < 3) {
-                            s_tab_selected_row[TAB_GAME_OPTIONS] = GAME_OPT_LOAD_STATE_1 + card_slot;
-                            s_hover_load_save_slot = -1;
-                            SoePlayUiSfx(1);
-                            OpenSaveSlotConfirm(card_slot);
-                            return false;
-                        }
-                        if (card_hit == GAME_CARD_HIT_GUARD && card_slot >= 0 && card_slot < 3) {
-                            s_tab_selected_row[TAB_GAME_OPTIONS] = GAME_OPT_LOAD_STATE_1 + card_slot;
-                            return false;
-                        }
-                    }
-
                     /* Check if an option row was clicked */
                     int start_y = 36;
                     int row_h = 16;
@@ -11569,7 +11601,6 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 } else {
                     s_menu_open = false;
                     s_sb_dragging = false;
-                    s_hover_load_save_slot = -1;
                     SoePlayUiSfx(2);
                     return false;
                 }
@@ -11604,7 +11635,6 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     s_game_scroll_y += delta * GetGameTabRowHeight();
                     if (s_game_scroll_y < 0) s_game_scroll_y = 0;
                     if (s_game_scroll_y > sb.max_scroll) s_game_scroll_y = sb.max_scroll;
-                    s_hover_load_save_slot = -1;
                 }
             } else {
                 GetVideoTabScrollbarMetrics(0, drawer_w, &sb);
@@ -11639,9 +11669,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     return false;
                 }
             }
-            if (s_reset_confirm != RESET_CONFIRM_NONE) {
-                s_hover_load_save_slot = -1;
-            } else if (fx <= drawer_w) {
+            if (s_reset_confirm == RESET_CONFIRM_NONE && fx <= drawer_w) {
                 /* Do not hover-select rows while pointer is over the scrollbar */
                 if (s_active_tab == TAB_GAME_OPTIONS || s_active_tab == TAB_VIDEO_OPTIONS) {
                     SoeScrollbarMetrics sb;
@@ -11651,13 +11679,9 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                         GetVideoTabScrollbarMetrics(0, drawer_w, &sb);
                     }
                     if (sb.max_scroll > 0 && fx >= sb.x - 1) {
-                        s_hover_load_save_slot = -1;
                         return true;
                     }
                 }
-                s_hover_load_save_slot = (s_active_tab == TAB_GAME_OPTIONS)
-                    ? HitTestGameLoadCardSaveBtnHover(fx, fy, drawer_w)
-                    : -1;
                 int start_y = 36, row_h = 16;
                 GetTabRowLayout(s_active_tab, &start_y, &row_h);
                 int count = GetTabOptionCount(s_active_tab);
@@ -11678,8 +11702,6 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     s_tab_selected_row[s_active_tab] = hover_row;
                     SoePlayUiSfx(0);
                 }
-            } else {
-                s_hover_load_save_slot = -1;
             }
         }
     }
@@ -11937,7 +11959,6 @@ static void PollMenuKeyboardDirect(void)
             s_map_picker_open = false;
         } else {
             s_reset_confirm = RESET_CONFIRM_NONE;
-            s_hover_load_save_slot = -1;
         }
     }
     s_prev_toggle = menu_toggle_down;
@@ -11959,7 +11980,6 @@ static void PollMenuKeyboardDirect(void)
                 s_debug_overlay = true;
                 s_menu_open = false;
                 s_reset_confirm = RESET_CONFIRM_NONE;
-                s_hover_load_save_slot = -1;
                 s_map_picker_open = false;
                 SyncDogFormFromRam();
                 s_rt_hold_triggered = true;
@@ -11972,7 +11992,6 @@ static void PollMenuKeyboardDirect(void)
                 s_debug_overlay = true;
                 s_menu_open = false;
                 s_reset_confirm = RESET_CONFIRM_NONE;
-                s_hover_load_save_slot = -1;
                 s_map_picker_open = false;
                 SyncDogFormFromRam();
                 s_rt_hold_triggered = true;
@@ -12095,7 +12114,6 @@ static void PollMenuKeyboardDirect(void)
         } else if (cancel_down && !s_prev_pad_cancel) {
             /* B (East) / Z / Backspace closes the Settings slide-out menu */
             s_menu_open = false;
-            s_hover_load_save_slot = -1;
             SoePlayUiSfx(2);
         } else if (bind_down && !s_prev_pad_bind &&
                    s_active_tab == TAB_INPUT_OPTIONS && IsInputHotkeyRow(cur_row)) {
@@ -12109,12 +12127,10 @@ static void PollMenuKeyboardDirect(void)
         } else if (fast_prev_down && !s_prev_fast_prev) {
             /* Pager / [: Previous Tab */
             s_active_tab = (SoeMenuTab)(((int)s_active_tab - 1 + TAB_COUNT) % TAB_COUNT);
-            s_hover_load_save_slot = -1;
             SoePlayUiSfx(0);
         } else if (fast_next_down && !s_prev_fast_next) {
             /* Pager / ]: Next Tab */
             s_active_tab = (SoeMenuTab)(((int)s_active_tab + 1) % TAB_COUNT);
-            s_hover_load_save_slot = -1;
             SoePlayUiSfx(0);
         } else if (up_down && !s_prev_up) {
             /* Joystick / D-Pad Up: Move selection cursor up */
@@ -15144,16 +15160,16 @@ static void DrawGameLoadStateCards(uint32_t *pixels, int stride, int frame_w, in
         }
 
         /* Card caption bar: Slot label on left + Ready/Empty status on right */
-        int cap_y = img_y + img_h + 1;
+        int cap_y = img_y + img_h + 2;
         if (cap_y >= clip_y0 && cap_y + cap_h <= view_bot) {
             char left_buf[16];
-            snprintf(left_buf, sizeof(left_buf), "%sSlot %d", is_sel ? "> " : "", slot + 1);
+            snprintf(left_buf, sizeof(left_buf), SoeTr("%sSlot %d"), is_sel ? "> " : "", slot + 1);
             const char *right_str = has_state ? "[Ready]" : "[Empty]";
             if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 10) {
                 right_str = has_state ? "Ready" : "Empty";
             }
             if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 10) {
-                snprintf(left_buf, sizeof(left_buf), "Slot %d", slot + 1);
+                snprintf(left_buf, sizeof(left_buf), SoeTr("Slot %d"), slot + 1);
             }
             if (MeasureSmallText(left_buf) + MeasureSmallText(right_str) > card_w - 10) {
                 snprintf(left_buf, sizeof(left_buf), "%sS%d", is_sel ? "> " : "", slot + 1);
@@ -15166,35 +15182,6 @@ static void DrawGameLoadStateCards(uint32_t *pixels, int stride, int frame_w, in
             DrawSmallText(pixels, stride, frame_h, card_x + 4, cap_y, left_buf, left_col);
             int rw = MeasureSmallText(right_str);
             DrawSmallText(pixels, stride, frame_h, card_x + card_w - rw - 4, cap_y, right_str, right_col);
-        }
-
-        /* Clickable [ Save ] button inside the card footer (opens Yes/No confirmation dialog) */
-        int btn_x, btn_y, btn_w, btn_h;
-        GetGameLoadCardSaveBtnRect(card_x, card_y, card_w, card_h, &btn_x, &btn_y, &btn_w, &btn_h);
-        if (btn_y + btn_h > clip_y0 && btn_y < clip_y1) {
-            bool save_hovered = (s_reset_confirm == RESET_CONFIRM_NONE && s_hover_load_save_slot == slot);
-            if (save_hovered) {
-                DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
-                                               ClampByte(tc->sel_r + 28), ClampByte(tc->sel_g + 28), ClampByte(tc->sel_b + 28), 240);
-                DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
-                                       tc->sel_brd_r, tc->sel_brd_g, tc->sel_brd_b, 250);
-            } else if (is_sel) {
-                DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
-                                               tc->inact_r, tc->inact_g, tc->inact_b, 215);
-                DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
-                                       tc->sel_brd_r, tc->sel_brd_g, tc->sel_brd_b, 200);
-            } else {
-                DrawSemiTransparentRectClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
-                                               10, 18, 36, 175);
-                DrawRectOutlineClipped(pixels, stride, clip_y0, clip_y1, btn_x, btn_y, btn_w, btn_h,
-                                       tc->inact_brd_r, tc->inact_brd_g, tc->inact_brd_b, 195);
-            }
-            if (btn_y >= clip_y0 && btn_y + btn_h <= clip_y1) {
-                const char *save_lbl = "[ Save ]";
-                int sw = MeasureSmallText(save_lbl);
-                uint32_t save_col = (save_hovered || is_sel) ? 0xFFFFFFFFu : tc->subtext_col;
-                DrawSmallText(pixels, stride, frame_h, btn_x + (btn_w - sw) / 2, btn_y + (s_menu_full_font ? 2 : 1), save_lbl, save_col);
-            }
         }
     }
 }
@@ -15585,8 +15572,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     DrawSmallText(pixels, stride, frame_h, content_x + 3, text_y, ">", 0xFFFFFFFF);
                 }
 
-                char label_buf[64];
-                char val_buf[64];
+                char label_buf[160];
+                char val_buf[160];
                 label_buf[0] = '\0';
                 val_buf[0] = '\0';
 
@@ -15595,7 +15582,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 case GAME_OPT_SAVE_STATE_2:
                 case GAME_OPT_SAVE_STATE_3: {
                     int slot = i - GAME_OPT_SAVE_STATE_1;
-                    snprintf(label_buf, sizeof(label_buf), "Save State Slot %d", slot + 1);
+                    snprintf(label_buf, sizeof(label_buf), SoeTr("Save State Slot %d"), slot + 1);
                     snprintf(val_buf, sizeof(val_buf), "%s", SoeStateSlotExists(slot) ? "[Saved]" : "[Empty]");
                     break;
                 }
@@ -15698,9 +15685,9 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 "* Slot 2: A Load | X Save (Yes/No confirm).",
                 "* Slot 3: A Load | X Save (Yes/No confirm).",
 #else
-                "* Slot 1: A/Click Load | X/[Save] Save",
-                "* Slot 2: A/Click Load | X/[Save] Save",
-                "* Slot 3: A/Click Load | X/[Save] Save",
+                "* Slot 1: A/Click Load | X Save",
+                "* Slot 2: A/Click Load | X Save",
+                "* Slot 3: A/Click Load | X Save",
 #endif
                 "* 4:3 pillarbox all maps, classic ring menu & checkerboard.",
 #ifdef __ANDROID__
@@ -15718,13 +15705,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 "* Save all settings and SRAM, then exit to desktop."
 #endif
             };
-            char hover_save_desc[64];
             const char *desc = (sel_row >= 0 && sel_row < GAME_OPT_COUNT) ? kGameDescs[sel_row] : "";
-            if (s_hover_load_save_slot >= 0 && s_hover_load_save_slot < 3) {
-                snprintf(hover_save_desc, sizeof(hover_save_desc),
-                         "* Save state to Slot %d (asks Yes/No).", s_hover_load_save_slot + 1);
-                desc = hover_save_desc;
-            }
             int desc_y = s_menu_full_font ? 186 : 189;
             if (s_menu_toast_timer > 0) {
                 s_menu_toast_timer--;
@@ -15833,8 +15814,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     DrawSmallText(pixels, stride, frame_h, content_x + 2, text_y, ">", 0xFFFFFFFF);
                 }
 
-                char label_buf[64];
-                char val_buf[64];
+                char label_buf[160];
+                char val_buf[160];
                 label_buf[0] = '\0';
                 val_buf[0] = '\0';
 
@@ -15866,7 +15847,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     snprintf(label_buf, sizeof(label_buf), "Window Scaling");
                     int cur_scale = snesrecomp_get_window_scale();
                     if (g_config.fullscreen) snprintf(val_buf, sizeof(val_buf), "Fullscreen");
-                    else snprintf(val_buf, sizeof(val_buf), "%dx Native", cur_scale > 0 ? cur_scale : 4);
+                    else snprintf(val_buf, sizeof(val_buf), SoeTr("%dx Native"), cur_scale > 0 ? cur_scale : 4);
                     break;
                 }
                 case VIDEO_OPT_VSYNC: {
@@ -15973,8 +15954,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 }
 
                 int text_y = row_y + 2;
-                char label_buf[64] = "";
-                char val_buf[64] = "";
+                char label_buf[160] = "";
+                char val_buf[160] = "";
 
                 switch (i) {
                 case AUDIO_OPT_ENABLE:
@@ -15994,7 +15975,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     if (pidx == 1) {
                         snprintf(val_buf, sizeof(val_buf), "Original (SPC)");
                     } else if (pidx == 0) {
-                        snprintf(val_buf, sizeof(val_buf), "Default (%d)", pcnt);
+                        snprintf(val_buf, sizeof(val_buf), SoeTr("Default (%d)"), pcnt);
                     } else {
                         char short_name[22];
                         snprintf(short_name, sizeof(short_name), "%.18s%s",
@@ -16012,11 +15993,11 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     break;
                 case AUDIO_OPT_FREQ:
                     snprintf(label_buf, sizeof(label_buf), "Audio Sample Rate");
-                    snprintf(val_buf, sizeof(val_buf), "%u Hz", (unsigned)g_config.audio_freq);
+                    snprintf(val_buf, sizeof(val_buf), SoeTr("%u Hz"), (unsigned)g_config.audio_freq);
                     break;
                 case AUDIO_OPT_SAMPLES:
                     snprintf(label_buf, sizeof(label_buf), "Audio Buffer Size");
-                    snprintf(val_buf, sizeof(val_buf), "%u samples", (unsigned)g_config.audio_samples);
+                    snprintf(val_buf, sizeof(val_buf), SoeTr("%u samples"), (unsigned)g_config.audio_samples);
                     break;
                 case AUDIO_OPT_RESET:
                     snprintf(label_buf, sizeof(label_buf), "[ Reset Audio Settings to Default ]");
@@ -16073,8 +16054,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     DrawSmallText(pixels, stride, frame_h, content_x + 2, row_y + 2, ">", 0xFFFFFFFF);
                 }
 
-                char label_buf[64];
-                char val_buf[64];
+                char label_buf[160];
+                char val_buf[160];
                 label_buf[0] = '\0';
                 val_buf[0] = '\0';
 
@@ -16166,8 +16147,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     DrawSmallText(pixels, stride, frame_h, content_x + 2, row_y + 2, ">", 0xFFFFFFFF);
                 }
 
-                char label_buf[64];
-                char val_buf[64];
+                char label_buf[160];
+                char val_buf[160];
                 label_buf[0] = '\0';
                 val_buf[0] = '\0';
 
@@ -16261,8 +16242,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                     DrawSmallText(pixels, stride, frame_h, content_x + 2, text_y, ">", 0xFFFFFFFF);
                 }
 
-                char label_buf[64];
-                char val_buf[64];
+                char label_buf[160];
+                char val_buf[160];
                 label_buf[0] = '\0';
                 val_buf[0] = '\0';
 
@@ -16374,7 +16355,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             if (s_draw_full_font) {
                 int box_y = 167;
                 char l1[192], l2[128];
-                snprintf(l1, sizeof(l1), "Hotkeys: Menu [%s]  Debug [%s]", menu_pair, debug_pair);
+                snprintf(l1, sizeof(l1), SoeTr("Hotkeys: Menu [%s]  Debug [%s]"), menu_pair, debug_pair);
                 snprintf(l2, sizeof(l2), "Tabs: %s | Keys: Z/X/S/A (keybinds.ini)", pager_str);
                 DrawThemedHighlightRect(pixels, stride, frame_h, content_x, box_y, content_w, 30, &tc, false);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 3, l1, 0xFFFFFFFF);
@@ -16382,7 +16363,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             } else {
                 int box_y = 152;
                 char l3[224];
-                snprintf(l3, sizeof(l3), "Hotkeys: Menu [%s]  Debug [%s]  Tab [%s]",
+                snprintf(l3, sizeof(l3), SoeTr("Hotkeys: Menu [%s]  Debug [%s]  Tab [%s]"),
                          menu_pair, debug_pair, pager_str);
                 DrawThemedHighlightRect(pixels, stride, frame_h, content_x, box_y, content_w, 42, &tc, false);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 6,
@@ -16420,7 +16401,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 char help_title[64], help_tabs[96], help_dbg[128];
                 snprintf(help_title, sizeof(help_title), "Evertopia - v%s", SNES_GAME_VERSION);
                 snprintf(help_tabs, sizeof(help_tabs), "Tabs: %s or [ / ] or click tab bar", pager_str);
-                snprintf(help_dbg, sizeof(help_dbg), "Debug: %s for Warps & Stats", dbg_combo);
+                snprintf(help_dbg, sizeof(help_dbg), SoeTr("Debug: %s for Warps & Stats"), dbg_combo);
                 const char *kHelpLines[12] = {
                     help_title,
                     "Move: D-Pad/Arrows | A: Toggle | B: Close",
@@ -16442,8 +16423,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             } else {
                 char help_title[80], help_tabs[96], help_dbg[128];
                 snprintf(help_title, sizeof(help_title), "Evertopia - v%s (Secret of Evermore)", SNES_GAME_VERSION);
-                snprintf(help_tabs, sizeof(help_tabs), "Switch Tab: %s (or [ / ]), or click header", pager_str);
-                snprintf(help_dbg, sizeof(help_dbg), "Debug Menu: %s opens Warps, Forms, Stats", dbg_combo);
+                snprintf(help_tabs, sizeof(help_tabs), SoeTr("Switch Tab: %s (or [ / ]), or click header"), pager_str);
+                snprintf(help_dbg, sizeof(help_dbg), SoeTr("Debug Menu: %s opens Warps, Forms, Stats"), dbg_combo);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 4,  help_title, 0xFFFFFFFF);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 14, "----------------------------------------", tc.muted_col);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 24, "Navigation: D-Pad / Arrows; A toggles; B / Esc closes", tc.subtext_col);
@@ -16478,8 +16459,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             int rem_sec = (s_capture_deadline_ms > now_ms)
                               ? (int)((s_capture_deadline_ms - now_ms + 999u) / 1000u)
                               : 0;
-            char cap_sub[48];
-            snprintf(cap_sub, sizeof(cap_sub), "Esc or Click to cancel (%ds)", rem_sec);
+            char cap_sub[128];
+            snprintf(cap_sub, sizeof(cap_sub), SoeTr("Esc or Click to cancel (%ds)"), rem_sec);
 
             int pw = MeasureSmallText(cap_prompt);
             int sw = MeasureSmallText(cap_sub);
@@ -16523,19 +16504,19 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                                 tc.div_r, tc.div_g, tc.div_b, 190);
 
         /* Bottom Navigation Hints Footer (centered, auto-fits width) */
-        char foot_full[96], foot_med[72], foot_short[56];
+        char foot_full[192], foot_med[144], foot_short[128];
         const char *pager_str = GetActivePadPagerLabel();
         if (s_menu_pad_hotkey != 0u) {
             char m_pad_lbl[24];
             FormatPadHotkeyLabel(s_menu_pad_hotkey, m_pad_lbl, sizeof(m_pad_lbl));
-            snprintf(foot_full, sizeof(foot_full), "%s: Tab | D-Pad: Move | A: Toggle | B/%s/Esc: Close",
+            snprintf(foot_full, sizeof(foot_full), SoeTr("%s: Tab | D-Pad: Move | A: Toggle | B/%s/Esc: Close"),
                      pager_str, m_pad_lbl);
         } else {
-            snprintf(foot_full, sizeof(foot_full), "%s: Tab | D-Pad: Move | A: Toggle | B/Esc: Close",
+            snprintf(foot_full, sizeof(foot_full), SoeTr("%s: Tab | D-Pad: Move | A: Toggle | B/Esc: Close"),
                      pager_str);
         }
-        snprintf(foot_med, sizeof(foot_med), "%s:Tab  D-Pad:Move  A:Set  B/Esc:Close", pager_str);
-        snprintf(foot_short, sizeof(foot_short), "%s:Tab  A:Set  B/Esc:Close", pager_str);
+        snprintf(foot_med, sizeof(foot_med), SoeTr("%s:Tab  D-Pad:Move  A:Set  B/Esc:Close"), pager_str);
+        snprintf(foot_short, sizeof(foot_short), SoeTr("%s:Tab  A:Set  B/Esc:Close"), pager_str);
         const char *footer_text = foot_full;
         if (MeasureSmallText(footer_text) > drawer_w - 12) {
             footer_text = foot_med;
@@ -16716,7 +16697,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                             tc.sel_brd_r, tc.sel_brd_g, tc.sel_brd_b, 235);
 
             char hdr_buf[32];
-            snprintf(hdr_buf, sizeof(hdr_buf), "Set Map %u Mode:", (unsigned)loaded_map);
+            snprintf(hdr_buf, sizeof(hdr_buf), SoeTr("Set Map %u Mode:"), (unsigned)loaded_map);
             DrawSmallText(pixels, stride, frame_h, picker_x + 6, picker_y + 3, hdr_buf, 0xFFFFFFFF);
 
             /* Divider line */
@@ -16828,7 +16809,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 break;
             case DBG_DOG_FORM:
                 /* Right arrow beside option that cycles through dog forms */
-                snprintf(text_buf, sizeof(text_buf), "Dog: %s >", kDogFormNames[s_dog_form]);
+                snprintf(text_buf, sizeof(text_buf), SoeTr("Dog: %s >"), SoeTr(kDogFormNames[s_dog_form]));
                 break;
             case DBG_WARP:
                 snprintf(text_buf, sizeof(text_buf), "Warp [A] >");
@@ -16900,7 +16881,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                           "== Mode 7 Scenes ==", 0xFFFFFFFF);
 
             char m7_sub[64];
-            snprintf(m7_sub, sizeof(m7_sub), "Widescreen Mode 7  [%d/%d]",
+            snprintf(m7_sub, sizeof(m7_sub), SoeTr("Widescreen Mode 7  [%d/%d]"),
                      s_mode7_cursor + 1, kMode7SceneCount);
             DrawSmallText(pixels, stride, frame_h, m7_x + 11, m7_y + 18, m7_sub, 0xFF90F0FFu);
 
@@ -16964,19 +16945,19 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             char jb_sub[64];
             if (has_song_playing) {
                 if (cur_fmt != SOE_AUDIO_FMT_NONE) {
-                    snprintf(jb_sub, sizeof(jb_sub), "%02u [Custom: %s] [%d/%d]",
+                    snprintf(jb_sub, sizeof(jb_sub), SoeTr("%02u [Custom: %s] [%d/%d]"),
                              (unsigned)cur_sid,
                              SoeCustomMusicFormatTag(cur_fmt),
                              (s_jukebox_song_count > 0) ? (s_jukebox_cursor + 1) : 0,
                              s_jukebox_song_count);
                 } else {
-                    snprintf(jb_sub, sizeof(jb_sub), "%02u [Original SPC] [%d/%d]",
+                    snprintf(jb_sub, sizeof(jb_sub), SoeTr("%02u [Original SPC] [%d/%d]"),
                              (unsigned)cur_sid,
                              (s_jukebox_song_count > 0) ? (s_jukebox_cursor + 1) : 0,
                              s_jukebox_song_count);
                 }
             } else {
-                snprintf(jb_sub, sizeof(jb_sub), "Now: --  [%d/%d]",
+                snprintf(jb_sub, sizeof(jb_sub), SoeTr("Now: --  [%d/%d]"),
                          (s_jukebox_song_count > 0) ? (s_jukebox_cursor + 1) : 0,
                          s_jukebox_song_count);
             }
@@ -17091,7 +17072,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                           "== Key & Trade ==", 0xFFFFFFFF);
 
             char kt_sub[40];
-            snprintf(kt_sub, sizeof(kt_sub), "Click/A: Add Item  [%d/%d]",
+            snprintf(kt_sub, sizeof(kt_sub), SoeTr("Click/A: Add Item  [%d/%d]"),
                      s_key_trade_cursor + 1, kKeyTradeItemCount);
             DrawSmallText(pixels, stride, frame_h, kt_x + 11, kt_y + 18, kt_sub, 0xFF90F0FF);
 
@@ -17178,7 +17159,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             char wp_sub[40];
             if (s_warp_location_count > 0 && s_warp_cursor >= 0 && s_warp_cursor < s_warp_location_count) {
                 uint16_t sel_id = s_warp_locations[s_warp_cursor].map_id;
-                snprintf(wp_sub, sizeof(wp_sub), "Map %u ($%02X)  [%d/%d]",
+                snprintf(wp_sub, sizeof(wp_sub), SoeTr("Map %u ($%02X)  [%d/%d]"),
                          (unsigned)sel_id, (unsigned)sel_id,
                          s_warp_cursor + 1, s_warp_location_count);
             } else {
@@ -17251,7 +17232,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
             const char *wp_f1 = "[A] Warp     [B] Close";
             char wp_f2[48];
-            snprintf(wp_f2, sizeof(wp_f2), "Up/Dn: Scroll   %s: +/-10", GetActivePadPagerLabel());
+            snprintf(wp_f2, sizeof(wp_f2), SoeTr("Up/Dn: Scroll   %s: +/-10"), GetActivePadPagerLabel());
             int fw1 = MeasureSmallText(wp_f1);
             int fw2 = MeasureSmallText(wp_f2);
             DrawSmallText(pixels, stride, frame_h, wp_x + (wp_w - fw1) / 2, wp_y + 138, wp_f1, 0xFFFFFFFF);

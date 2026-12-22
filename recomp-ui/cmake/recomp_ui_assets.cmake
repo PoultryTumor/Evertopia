@@ -6,6 +6,7 @@
 set(_RUI_COMMON_FONT_ASSETS
     "${RUI_ASSETS}/common/fonts/LatoLatin-Regular.ttf"
     "${RUI_ASSETS}/common/fonts/LatoLatin-Bold.ttf"
+    "${RUI_ASSETS}/common/fonts/NotoSans-Regular.ttf"
     "${RUI_ASSETS}/common/fonts/OpenMoji-black-glyf.ttf"
     "${RUI_ASSETS}/common/fonts/NotoSansSymbols2-Regular.ttf")
 

@@ -43,6 +43,7 @@
 #ifdef RECOMP_LAUNCHER
 #include "recomp_launcher.h"
 #endif
+#include "launcher_i18n.h"
 
 #ifndef __ANDROID__
 #define SDL_MAIN_HANDLED 1
@@ -391,6 +392,13 @@ __attribute__((visibility("default"))) int SDL_main(int argc, char **argv)
 #ifdef RECOMP_LAUNCHER
     SoeRegisterLauncherSpcJukebox();
 #endif
+    {
+        const char *base_path = SDL_GetBasePath();
+        launcher_i18n_init(base_path);
+#if !SNESRECOMP_SDL3
+        if (base_path) SDL_free((void *)base_path);
+#endif
+    }
     atexit(SoeCustomMusicShutdown);
     return snesrecomp_desktop_main(&kGameHost, argc, argv);
 }

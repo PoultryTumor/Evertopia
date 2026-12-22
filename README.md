@@ -17,6 +17,15 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+### v1.3.0
+- **Multi-Language Support (8 Languages) & Launcher Language Selector:**
+  - Added a **Language** dropdown button directly under (and aligned with) **SPC Jukebox** in the launcher top bar (`launcher_imgui.cpp`), immediately switching all launcher and in-game UI text on click and saving the selection to `Configs/language.cfg` for startup loading.
+  - Externalized all 638 launcher and in-game slide-out menu strings into human-editable UTF-8 language files inside the `Languages/` folder (staged automatically beside the executable): **English** (default), **Русский (Russian)**, **Español (Spanish)**, **Deutsch (German)**, **Français (French)**, **Português (Portuguese)**, **Italiano (Italian)**, and **Polski (Polish)**.
+- **Full Cyrillic & European Diacritic Font Support (Launcher & In-Game Menu):**
+  - Bundled `NotoSans-Regular.ttf` in the launcher (`recomp-ui`) with merged Cyrillic and Latin Extended-A/B glyph ranges, fixed UTF-8 codepoint stepping in tracked section headers (`eyebrow_tracked`), and made ROM metadata & Save row columns auto-size to translated labels.
+  - Added UTF-8 decoding and a matching proportional 6×8 bitmap font (`soe_cyrillic_font.h`) with 1px drop shadows and HD UI mirroring to the in-game slide-out menu (`slide_menu.c`), rendering Cyrillic and European accented characters crisply across all menu tabs, presets, descriptions, debug tools, jukebox, warp, and help screens.
+- **Desktop Platforms Updated (`v1.3.0`):** Rebuilt and published Linux x64 and Windows x64 Setup Packs (including `Languages/`).
+
 ### v1.2.4
 - **Standalone Pop-Out Map Viewer Window:**
   - Upgraded the launcher **Map Viewer** (`soe_map_viewer.hpp`) from an in-launcher modal into its own dedicated, resizable native OS window with an independent OpenGL/ImGui context (`"Evertopia Map Viewer"`), opening at double the launcher size (automatically clamped to fit your monitor) so maps have full breathing room while leaving the launcher independent.

@@ -796,7 +796,7 @@ static void draw_builtin_rom_picker_contents(LauncherModel* m,
             g_picker.error[0] = '\0';
     }
 
-    if (ImGui::Button("Up", ImVec2(px(82), px(30)))) {
+    if (ImGui::Button(ui_text("Up"), ImVec2(px(82), px(30)))) {
         fs::path parent = fs::path(g_picker.directory).parent_path();
         if (!parent.empty()) {
             std::snprintf(g_picker.directory, sizeof(g_picker.directory),
@@ -806,7 +806,7 @@ static void draw_builtin_rom_picker_contents(LauncherModel* m,
         }
     }
     ImGui::SameLine();
-    if (ImGui::Button("Home", ImVec2(px(82), px(30)))) {
+    if (ImGui::Button(ui_text("Home"), ImVec2(px(82), px(30)))) {
         if (const char* home = std::getenv("HOME")) {
             std::snprintf(g_picker.directory, sizeof(g_picker.directory),
                           "%s", home);
@@ -1501,6 +1501,25 @@ void apply_scale(const LauncherTheme& th, float scale, const char* font_path,
         loaded = base_font != nullptr;
     }
     if (!loaded) { cfg.SizePixels = body; base_font = io.Fonts->AddFontDefault(&cfg); }
+    // Merge Cyrillic + Latin Extended from NotoSans-Regular.ttf so Russian and
+    // other localized strings render crisply alongside LatoLatin.
+    {
+        static const ImWchar kCyrillicExtRanges[] = {
+            0x0100, 0x024F,   // Latin Extended-A/B
+            0x0400, 0x052F,   // Cyrillic + Cyrillic Supplement
+            0x2010, 0x2027,   // General Punctuation
+            0x2116, 0x2116,   // Numero sign (№)
+            0,
+        };
+        std::string cyr_path = asset("assets/fonts/NotoSans-Regular.ttf");
+        if (FILE* cf = fopen(cyr_path.c_str(), "rb")) {
+            fclose(cf);
+            merge_font_if_present(cyr_path.c_str(), body, density, kCyrillicExtRanges);
+        } else {
+            merge_font_if_present("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                                  body, density, kCyrillicExtRanges);
+        }
+    }
     // Merge a Japanese subset atlas over the Latin base when the game ships one
     // (PMS-J's kana cart names / trainer strings). MergeMode folds the JP glyphs
     // into the same font so mixed Latin+kana strings render in one pass; absent
@@ -1795,11 +1814,17 @@ void eyebrow_tracked(const char* s) {
     // letter-spaced text
     float x = p.x + px(10.0f);
     ImU32 c = imcol(th.accent2);
-    char buf[2] = {0,0};
-    for (const char* q = s; *q; ++q) {
-        buf[0] = *q;
+    for (const char* q = s; *q; ) {
+        unsigned char lead = (unsigned char)*q;
+        int len = 1;
+        if ((lead & 0xE0u) == 0xC0u && q[1]) len = 2;
+        else if ((lead & 0xF0u) == 0xE0u && q[1] && q[2]) len = 3;
+        else if ((lead & 0xF8u) == 0xF0u && q[1] && q[2] && q[3]) len = 4;
+        char buf[5] = {0, 0, 0, 0, 0};
+        for (int i = 0; i < len; ++i) buf[i] = q[i];
         dl->AddText(ImVec2(x, p.y), c, buf);
         x += ImGui::CalcTextSize(buf).x + px(2.2f);
+        q += len;
     }
     ImGui::Dummy(ImVec2(x - p.x, h));
     ImGui::Spacing();
@@ -2969,6 +2994,8 @@ static int s_jukebox_selected_idx = 0;
 static int s_jukebox_playing_idx = -1;
 static float s_jukebox_volume = 0.85f;
 static bool s_jukebox_open_req = false;
+static bool s_language_open_req = false;
+static ImVec2 s_language_anchor = ImVec2(0.0f, 0.0f);
 static ImVec2 s_jukebox_anchor = ImVec2(0.0f, 0.0f);
 
 static bool has_spc_ext_ci(const char* name) {
@@ -3548,6 +3575,32 @@ static void jukebox_play_index(int idx) {
     }
 }
 
+static void draw_language_popup(const LauncherTheme& th) {
+    if (s_language_open_req) {
+        ImGui::OpenPopup("LanguagePopup");
+        s_language_open_req = false;
+    }
+    ImGui::SetNextWindowPos(s_language_anchor, ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(px(190.0f), 0.0f), ImGuiCond_Always);
+    if (!ImGui::BeginPopup("LanguagePopup")) {
+        return;
+    }
+    ImGui::TextColored(col(th.accent), "%s", ui_text("Language"));
+    ImGui::Separator();
+    const char* cur = launcher_i18n_language();
+    const int count = launcher_i18n_language_count();
+    for (int i = 0; i < count; ++i) {
+        const char* name = launcher_i18n_language_name(i);
+        const char* disp = launcher_i18n_language_display_name(i);
+        bool selected = (cur && name && std::strcmp(cur, name) == 0);
+        if (ImGui::Selectable(disp, selected)) {
+            launcher_i18n_set_language(name);
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    ImGui::EndPopup();
+}
+
 static void draw_jukebox_popup(const LauncherTheme& th) {
     if (s_jukebox_open_req) {
         ImGui::OpenPopup("JukeboxPopup");
@@ -3564,7 +3617,7 @@ static void draw_jukebox_popup(const LauncherTheme& th) {
 
     ImGui::TextColored(col(th.accent), "%s", ui_text("Soundtrack Jukebox"));
     if (s_jukebox_playing_idx >= 0 && s_jukebox_playing_idx < (int)s_spc_tracks.size() && state != 0) {
-        const char* prefix = (state == 2) ? "Paused: " : "Playing: ";
+        const char* prefix = (state == 2) ? ui_text("Paused: ") : ui_text("Playing: ");
         ImGui::TextColored(col(state == 2 ? th.text_muted : th.accent2), "%s%s",
                            prefix, s_spc_tracks[s_jukebox_playing_idx].display_name.c_str());
     } else {
@@ -3574,14 +3627,16 @@ static void draw_jukebox_popup(const LauncherTheme& th) {
     ImGui::Spacing();
     const bool has_tracks = !s_spc_tracks.empty();
     ImGui::BeginDisabled(!has_tracks || !sp);
-    const float btn_h = px(30.0f);
+    const float btn_h = std::max(px(34.0f), ImGui::GetFrameHeight());
     const float gap = px(8.0f);
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float nav_w = px(62.0f);
-    const float play_btn_w = px(118.0f);
+    const float nav_w = px(60.0f);
+    const float mid_w = (avail_w - nav_w * 2.0f - gap * 3.0f) * 0.5f;
+    const float play_btn_w = mid_w > px(76.0f) ? mid_w : px(76.0f);
     const float stop_w = (avail_w - nav_w * 2.0f - play_btn_w - gap * 3.0f);
     const float stop_btn_w = stop_w > px(76.0f) ? stop_w : px(76.0f);
 
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(6.0f), px(4.0f)));
     if (ImGui::Button("|<", ImVec2(nav_w, btn_h))) {
         int n = (int)s_spc_tracks.size();
         int prev = (s_jukebox_playing_idx >= 0) ? (s_jukebox_playing_idx + n - 1) % n :
@@ -3614,6 +3669,7 @@ static void draw_jukebox_popup(const LauncherTheme& th) {
                    (s_jukebox_selected_idx + 1) % n;
         jukebox_play_index(next);
     }
+    ImGui::PopStyleVar();
 
     ImGui::Spacing();
     int vol_pct = (int)(s_jukebox_volume * 100.0f + 0.5f);
@@ -3944,7 +4000,7 @@ static void draw_sfx_jukebox_popup(const LauncherTheme& th) {
 
     ImGui::TextColored(col(th.accent), "%s", ui_text("SFX Jukebox"));
     if (s_sfx_jukebox_playing_idx >= 0 && s_sfx_jukebox_playing_idx < (int)s_sfx_tracks.size() && state != 0) {
-        const char* prefix = (state == 2) ? "Paused: " : "Playing: ";
+        const char* prefix = (state == 2) ? ui_text("Paused: ") : ui_text("Playing: ");
         ImGui::TextColored(col(state == 2 ? th.text_muted : th.accent2), "%s%s",
                            prefix, s_sfx_tracks[s_sfx_jukebox_playing_idx].display_name.c_str());
     } else {
@@ -3954,14 +4010,16 @@ static void draw_sfx_jukebox_popup(const LauncherTheme& th) {
     ImGui::Spacing();
     const bool has_tracks = !s_sfx_tracks.empty();
     ImGui::BeginDisabled(!has_tracks || !sp);
-    const float btn_h = px(30.0f);
+    const float btn_h = std::max(px(34.0f), ImGui::GetFrameHeight());
     const float gap = px(8.0f);
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float nav_w = px(62.0f);
-    const float play_btn_w = px(118.0f);
+    const float nav_w = px(60.0f);
+    const float mid_w = (avail_w - nav_w * 2.0f - gap * 3.0f) * 0.5f;
+    const float play_btn_w = mid_w > px(76.0f) ? mid_w : px(76.0f);
     const float stop_w = (avail_w - nav_w * 2.0f - play_btn_w - gap * 3.0f);
     const float stop_btn_w = stop_w > px(76.0f) ? stop_w : px(76.0f);
 
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(6.0f), px(4.0f)));
     if (ImGui::Button("|<##sfx_prev", ImVec2(nav_w, btn_h))) {
         int n = (int)s_sfx_tracks.size();
         int base = (s_sfx_jukebox_playing_idx >= 0 && state != 0) ? s_sfx_jukebox_playing_idx : s_sfx_jukebox_selected_idx;
@@ -3994,6 +4052,7 @@ static void draw_sfx_jukebox_popup(const LauncherTheme& th) {
         int next = (base + 1) % n;
         sfx_jukebox_play_index(next);
     }
+    ImGui::PopStyleVar();
 
     ImGui::Spacing();
     int vol_pct = (int)(s_sfx_jukebox_volume * 100.0f + 0.5f);
@@ -4384,7 +4443,15 @@ void draw_game_panel(LauncherModel* m, const LauncherTheme& th, bool fill_h = fa
     if (rom_meta.valid) {
         ImGui::Dummy(ImVec2(0, px(8.0f)));
         if (ImGui::BeginTable("rom_meta", 2, ImGuiTableFlags_SizingStretchProp)) {
-            ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, px(84));
+            static const char* const kMetaKeys[] = {
+                "ROM Title", "Header", "Country", "Format", "Size / SRAM", "Rev / Csum"
+            };
+            float key_col_w = px(84.0f);
+            for (const char* mk : kMetaKeys) {
+                float w = ImGui::CalcTextSize(ui_text(mk)).x + px(10.0f);
+                if (w > key_col_w) key_col_w = w;
+            }
+            ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, key_col_w);
             ImGui::TableSetupColumn("v", ImGuiTableColumnFlags_WidthStretch);
             if (rom_meta.title[0]) kv_row("ROM Title", rom_meta.title, th, false, false);
             kv_row("Header", rom_meta.headered ? "Yes (512B SMC)" : "No (Unheadered)", th, false, false);
@@ -4540,9 +4607,10 @@ void draw_save_row(LauncherModel* m, const LauncherTheme& th) {
     const float bw = px(84);
     ImGui::PushStyleColor(ImGuiCol_Text, col(th.text_muted));
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(ui_text("Save"));
+    const char* save_lbl = ui_text("Save");
+    ImGui::TextUnformatted(save_lbl);
     ImGui::PopStyleColor();
-    ImGui::SameLine(px(76));
+    ImGui::SameLine(std::max(px(76.0f), ImGui::CalcTextSize(save_lbl).x + px(14.0f)));
     ImGui::AlignTextToFramePadding();
     if (has_save) {
         // Just the file name (no size annotation) — right-elided with "…" so a
@@ -4563,11 +4631,11 @@ void draw_save_row(LauncherModel* m, const LauncherTheme& th) {
         }
         ImGui::TextUnformatted(shown);
     } else {
-        ImGui::TextColored(col(th.text_muted), "no save yet");
+        ImGui::TextColored(col(th.text_muted), "%s", ui_text("no save yet"));
     }
     ImGui::SameLine(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - bw*2 - px(th.spacing_sm));
     static const char* kSramPatterns[] = { "*.srm", "*.sav" };
-    if (ImGui::Button("Import", ImVec2(bw, px(30)))) {
+    if (ImGui::Button(ui_text("Import"), ImVec2(bw, px(30)))) {
         ui_pick_file(m, "Import SRAM save", {"*.srm", "*.sav"},
                      "Battery save (.srm .sav)", [m](const char* path) {
                          if (path)
@@ -7751,8 +7819,8 @@ void draw_credits(LauncherModel* m, const LauncherTheme& th) {
     ImGui::PushTextWrapPos();
     ImGui::TextWrapped("%s",
         (m->credits_text && m->credits_text[0])
-            ? m->credits_text
-            : "Credits have not been supplied for this title.");
+            ? ui_text(m->credits_text)
+            : ui_text("Credits have not been supplied for this title."));
     ImGui::PopTextWrapPos();
     ImGui::PopStyleColor();
     end_panel();
@@ -7815,14 +7883,14 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
 
             ImGui::SameLine();
             if (!can_pad) ImGui::BeginDisabled();
-            if (ImGui::Button("Save Profile"))
+            if (ImGui::Button(ui_text("Save Profile")))
                 launcher_binds_save_snes_gamepad(m, p + 1);
             if (ImGui::IsItemHovered() && can_pad)
                 ImGui::SetTooltip("Store this controller's mapping, name and "
                                   "deadzone so it comes back next time it is "
                                   "selected");
             ImGui::SameLine();
-            if (ImGui::Button("Rename")) {
+            if (ImGui::Button(ui_text("Rename"))) {
                 std::snprintf(s_snes_rename_buf, sizeof(s_snes_rename_buf),
                               "%s", m->player_pad_name[p]);
                 s_snes_rename_open = true;
@@ -7834,7 +7902,7 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
                     ImGui::SameLine(right - del_w);
                 else
                     ImGui::SameLine();
-                if (ImGui::Button("Delete Profile", ImVec2(del_w, 0)))
+                if (ImGui::Button(ui_text("Delete Profile"), ImVec2(del_w, 0)))
                     launcher_binds_delete_snes_gamepad(m, p + 1);
                 if (ImGui::IsItemHovered() && can_pad)
                     ImGui::SetTooltip("Forget this controller's saved profile. "
@@ -8429,10 +8497,10 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
                     ImGui::EndTable();
                 }
                 ImGui::Spacing();
-                if (ImGui::Button("Map All Bindings"))
+                if (ImGui::Button(ui_text("Map All Bindings")))
                     launcher_model_begin_map_all(m);
                 ImGui::SameLine();
-                if (ImGui::Button("Reset to Defaults"))
+                if (ImGui::Button(ui_text("Reset to Defaults")))
                     launcher_binds_reset_player(m, m->cfg_player + 1);
                 // Save Profile -- keyboard captures already write keybinds.ini
                 // on every rebind, so this is the explicit commit + flush.
@@ -8441,7 +8509,7 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
                     const float save_w = px(120.0f);
                     const float right = ImGui::GetWindowContentRegionMax().x;
                     ImGui::SameLine(right - save_w);
-                    if (ImGui::Button("Save Profile", ImVec2(save_w, 0))) {
+                    if (ImGui::Button(ui_text("Save Profile"), ImVec2(save_w, 0))) {
                         launcher_binds_save_psx_keyboard(m, p + 1);
                         s_kb_profile_saved_until = ImGui::GetTime() + 2.5;
                     }
@@ -8511,14 +8579,14 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
                     ImGui::EndTable();
                 }
                 ImGui::Spacing();
-                if (ImGui::Button("Map All Bindings")) {
+                if (ImGui::Button(ui_text("Map All Bindings"))) {
                     launcher_model_begin_map_all(m);
                     if (m->capturing && m->player_pad_id[p] &&
                         !launcher_input_gamepad_at_rest(m->player_pad_id[p]))
                         m->map_all_wait_release = true;
                 }
                 ImGui::SameLine();
-                if (ImGui::Button("Reset to Defaults"))
+                if (ImGui::Button(ui_text("Reset to Defaults")))
                     launcher_binds_reset_player(m, m->cfg_player + 1);
                 // Save Profile — name, choice, mappings, and deadzone for this GUID.
                 static double s_profile_saved_until = 0.0;
@@ -8526,7 +8594,7 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
                     const float save_w = px(120.0f);
                     const float right = ImGui::GetWindowContentRegionMax().x;
                     ImGui::SameLine(right - save_w);
-                    if (ImGui::Button("Save Profile", ImVec2(save_w, 0))) {
+                    if (ImGui::Button(ui_text("Save Profile"), ImVec2(save_w, 0))) {
                         launcher_binds_save_psx_gamepad(m, p + 1);
                         s_profile_saved_until = ImGui::GetTime() + 2.5;
                     }
@@ -8786,16 +8854,16 @@ void draw_controller_config_view(LauncherModel* m, const LauncherTheme& th) {
         }
 
         if (automap_running) {
-            if (ImGui::Button("Cancel Auto Map")) {
+            if (ImGui::Button(ui_text("Cancel Auto Map"))) {
                 s_automap_i = -1;
                 s_automap_player = -1;
             }
-        } else if (ImGui::Button("Auto Map All")) {
+        } else if (ImGui::Button(ui_text("Auto Map All"))) {
             s_automap_i = 0;
             s_automap_player = p;
         }
         ImGui::SameLine();
-        if (ImGui::Button("Reset to Defaults")) {
+        if (ImGui::Button(ui_text("Reset to Defaults"))) {
             if (settings_player_binds)
                 launcher_model_reset_player_bindings(m, m->cfg_player);
             else
@@ -16841,8 +16909,26 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
             if (s_sfx_tracks.empty() && ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s", ui_text("Extract SFX to (.WAV) required to enable SFX Jukebox."));
             }
+
+            // Language dropdown button directly under (and aligned with) SPC Jukebox
+            const float lang_y = jb_y + jb_h + px(6.0f);
+            ImGui::SetCursorPos(ImVec2(jb_x - ImGui::GetWindowPos().x, lang_y));
+            std::string lang_btn_lbl = std::string(ui_text("Language")) + "##launcher_lang_btn";
+            if (ImGui::Button(lang_btn_lbl.c_str(), ImVec2(jb_w, jb_h))) {
+                ImVec2 bmin = ImGui::GetItemRectMin();
+                ImVec2 bmax = ImGui::GetItemRectMax();
+                s_language_anchor = ImVec2(bmin.x, bmax.y + px(4.0f));
+                s_language_open_req = true;
+            }
+            const float lang_bottom = lang_y + jb_h;
+            if (lang_bottom > save_y) {
+                ImGui::SetCursorPos(ImVec2(save_x, lang_bottom));
+            } else {
+                ImGui::SetCursorPos(ImVec2(save_x, save_y));
+            }
+        } else {
+            ImGui::SetCursorPos(ImVec2(save_x, save_y));
         }
-        ImGui::SetCursorPos(ImVec2(save_x, save_y));
     }
     {   // right-aligned top-level navigation
         const float gap = px(6.0f);
@@ -16978,6 +17064,7 @@ void draw_ui(LauncherModel* m, const LauncherTheme& th, int logical_w, int logic
     draw_spc_extract_prompt_modal(m, th);
     draw_spc_export_modal(m, th);
     draw_jukebox_popup(th);
+    draw_language_popup(th);
     draw_sfx_jukebox_popup(th);
     draw_bios_confirm_modal(m, th);
     draw_bios_play_modal(m, th);
@@ -17554,6 +17641,7 @@ extern "C" LngAction launcher_backend_run(LauncherPlatform* p,
     std::string emoji_font_path =
         asset("assets/fonts/OpenMoji-black-glyf.ttf");
     float applied_scale = 0.0f;
+    launcher_i18n_init(asset("").c_str());
     launcher_debug_init();
     /* The ignore/block list, from beside the executable. Loaded once here
      * rather than lazily on the netplay page: the file is the authority for

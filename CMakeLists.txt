@@ -109,6 +109,7 @@ snesrecomp_target_generated_code(${_SOE_TARGET} ${CMAKE_SOURCE_DIR}/src/gen)
 snesrecomp_target_mod_catalog(${_SOE_TARGET} ${CMAKE_SOURCE_DIR}/mods/preloaded)
 # Any other directory the game reads exe-relative (a translations/ table, ...)
 # is staged with snesrecomp_target_stage_dir, never with a separate ALL target.
+snesrecomp_target_stage_dir(${_SOE_TARGET} ${CMAKE_SOURCE_DIR}/Languages Languages)
 
 target_include_directories(${_SOE_TARGET} PRIVATE
     ${SNESRECOMP_RUNNER_INCLUDE_DIRS}
@@ -179,10 +180,12 @@ if(NOT ANDROID)
         ${SNESRECOMP_ROOT}/host/snesrecomp_codegen_host.c)
     target_include_directories(${_SOE_TARGET} PRIVATE
         ${SNESRECOMP_ROOT}/host
-        ${RECOMP_UI_ROOT}/src)
+        ${RECOMP_UI_ROOT}/src
+        ${RECOMP_UI_ROOT}/src/common)
 else()
     target_include_directories(${_SOE_TARGET} PRIVATE
         ${RECOMP_UI_ROOT}/src
+        ${RECOMP_UI_ROOT}/src/common
         ${SNESRECOMP_ROOT}/third_party)
 endif()
 
