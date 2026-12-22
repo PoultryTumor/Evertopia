@@ -25,6 +25,11 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
   - Bundled `NotoSans-Regular.ttf` in the launcher (`recomp-ui`) with merged Cyrillic and Latin Extended-A/B glyph ranges, fixed UTF-8 codepoint stepping in tracked section headers (`eyebrow_tracked`), and made ROM metadata & Save row columns auto-size to translated labels.
   - Added UTF-8 decoding and a matching proportional 6×8 bitmap font (`soe_cyrillic_font.h`) with 1px drop shadows and HD UI mirroring to the in-game slide-out menu (`slide_menu.c`), rendering Cyrillic and European accented characters crisply across all menu tabs, presets, descriptions, debug tools, jukebox, warp, and help screens.
 - **Desktop Platforms Updated (`v1.3.0`):** Rebuilt and published Linux x64 and Windows x64 Setup Packs (including `Languages/`).
+<img width="550" height="542" alt="languages" src="https://github.com/user-attachments/assets/f8474529-557a-413c-ac83-357524e2c1fc" />
+
+If anyone wants another language added for Evertopia, add it as an Issue and I'll see if I can get it in for you.
+
+
 
 ### v1.2.4
 - **Standalone Pop-Out Map Viewer Window:**
