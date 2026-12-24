@@ -214,6 +214,15 @@ bool launcher_platform_open(LauncherPlatform* p, const char* title,
 
     p->window = SDL_CreateWindow(title ? title : "Launcher",
                                  win_w, win_h, flags);
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (!p->window && !SDL_GetHint(SDL_HINT_VIDEO_FORCE_EGL)) {
+        fprintf(stderr, "[launcher] SDL_CreateWindow failed (%s); retrying with EGL\n",
+                SDL_GetError());
+        SDL_SetHint(SDL_HINT_VIDEO_FORCE_EGL, "1");
+        p->window = SDL_CreateWindow(title ? title : "Launcher",
+                                     win_w, win_h, flags);
+    }
+#endif
     if (p->window) {
         SDL_SetWindowPosition(p->window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     }
