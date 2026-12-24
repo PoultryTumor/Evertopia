@@ -183,11 +183,15 @@ typedef enum {
     DIALOG_THEME_CRUSTACEA = 5,  /* Deep Crustacea Ocean Teal Glass */
     DIALOG_THEME_COLOSSEUM = 6,  /* Semi-muted Colosseum Crimson Glass */
     DIALOG_THEME_IVOR_TOWER = 7, /* Cool Ivor Tower Slate-Silver Glass */
-    DIALOG_THEME_ORIGINAL = 8,   /* Authentic 1995 SNES window pattern */
-    DIALOG_THEME_COUNT = 9
+    DIALOG_THEME_BLOSSOM = 8,    /* Vibrant Rose-Pink Glass */
+    DIALOG_THEME_GLACIER = 9,    /* Bright Icy Cyan Glass */
+    DIALOG_THEME_OBSIDIAN = 10,  /* Sleek Smoked Black Glass */
+    DIALOG_THEME_PEARL = 11,     /* Frosted White Glass (Dark Inverted Font) */
+    DIALOG_THEME_ORIGINAL = 12,  /* Authentic 1995 SNES window pattern */
+    DIALOG_THEME_COUNT = 13
 } SoeDialogTheme;
 #define DIALOG_THEME_BLUE_GLASS DIALOG_THEME_OMNITOPIA
-#define DIALOG_GLASS_COUNT 8
+#define DIALOG_GLASS_COUNT 12
 
 /* Tab 1: Video Options */
 enum {
@@ -448,6 +452,7 @@ static bool s_hd_mode7_enabled = true;    /* Slideout toggle: Native-res GPU HD 
 static bool s_original_mode = false;      /* Original Mode: 4:3 pillarbox all maps, classic ring menu & checkerboard windows */
 static bool s_menu_full_font = false;     /* Slideout Menu Font: false = Compact 6px ($C4:0C82), true = Full Size 8px ($C4:0000) */
 static bool s_draw_full_font = false;     /* Active font context during slideout menu rendering & hit-testing */
+static bool s_draw_light_bg_text = false; /* True when drawing inverted/dark ROM font on light glass (Pearl White) */
 static int  s_game_scroll_y = 0;          /* Pixel scroll offset for TAB_GAME_OPTIONS */
 static int  s_game_last_sel_row = -1;     /* Tracks selection changes so manual scroll isn't snapped back */
 static int  s_av_last_sel_row = -1;       /* Tracks selection changes on TAB_VIDEO_OPTIONS */
@@ -1802,11 +1807,33 @@ static void DrawRectOutline(uint32_t *dst, int stride, int h_max,
  * the 12-row cell) with a 1px dark navy drop shadow (0xFF040C24), scaling down the
  * menu text cleanly by 25% (6px vs 8px) with crisp integer pixels.
  */
+static uint32_t SoeAdaptColorForLightGlass(uint32_t col)
+{
+    int r = (int)((col >> 16) & 0xFFu);
+    int g = (int)((col >> 8) & 0xFFu);
+    int b = (int)(col & 0xFFu);
+    int luma = (r * 77 + g * 150 + b * 29) >> 8;
+    if (luma <= 120) return col;
+
+    int maxc = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    int minc = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    if (maxc - minc < 36) {
+        return 0xFF141A24u; /* Crisp deep charcoal ink for white/neutral text */
+    }
+    int nr = (r * 52) / 100;
+    int ng = (g * 52) / 100;
+    int nb = (b * 52) / 100;
+    return 0xFF000000u | ((uint32_t)nr << 16) | ((uint32_t)ng << 8) | (uint32_t)nb;
+}
+
 static void DrawSmallText(uint32_t *dst, int stride, int h_max,
                           int x0, int y0, const char *s, uint32_t col)
 {
     if (!dst || !s || stride <= 0 || h_max <= 0) return;
     s = SoeTr(s);
+    if (s_draw_light_bg_text) {
+        col = SoeAdaptColorForLightGlass(col);
+    }
 
     const uint8_t *rom = (g_snes && g_snes->cart && g_snes->cart->rom &&
                           g_snes->cart->romSize >= 0x041904u)
@@ -1822,7 +1849,7 @@ static void DrawSmallText(uint32_t *dst, int stride, int h_max,
         const int fg_yoff = use_main ? 1 : 2;
         const int sh_yoff = use_main ? 0 : 1;
         const int space_adv = use_main ? 4 : 3;
-        const uint32_t shadow_col = 0xFF040C24u;
+        const uint32_t shadow_col = s_draw_light_bg_text ? 0xFFF4F8FFu : 0xFF040C24u;
         bool mirror_hd = (s_hd_ui_main_dst && dst == s_hd_ui_main_dst);
         int cur_x = x0;
 
@@ -3042,26 +3069,41 @@ typedef struct {
     int sparkle_r, sparkle_g, sparkle_b; /* out of 10 */
     int shadow_r, shadow_g, shadow_b;
     int alpha;
+    bool is_light;
 } SoeGlassPalette;
 
 static const SoeGlassPalette kGlassPalettes[DIALOG_GLASS_COUNT] = {
     /* 0: Omnitopia (Signature Royal Blue Glass - Default) */
-    { "Omnitopia",  26,  76, 182,  10, 32, 98,  20, 34, 50,  12, 22, 36,   7,  9, 10,   6, 10, 24, 184 },
+    { "Omnitopia",  26,  76, 182,  10, 32, 98,  20, 34, 50,  12, 22, 36,   7,  9, 10,   6, 10, 24, 184, false },
     /* 1: Volcano (Fiery Molten Magma / Volcanic Orange-Red) */
-    { "Volcano",   196,  56,  14,  98, 18,  6,  56, 22,  8,  38, 14,  6,  10,  6,  2,  26,  6,  2, 192 },
+    { "Volcano",   196,  56,  14,  98, 18,  6,  56, 22,  8,  38, 14,  6,  10,  6,  2,  26,  6,  2, 192, false },
     /* 2: Swamp (Muted Moss / Emerald Green) */
-    { "Swamp",      28,  98,  56,  12, 44, 24,  18, 38, 24,  12, 26, 16,   6, 10,  7,   6, 16, 10, 186 },
+    { "Swamp",      28,  98,  56,  12, 44, 24,  18, 38, 24,  12, 26, 16,   6, 10,  7,   6, 16, 10, 186, false },
     /* 3: Nobilia (Muted Desert Sandstone Bronze-Gold) */
-    { "Nobilia",   128,  92,  32,  58, 38, 12,  36, 28, 14,  24, 18, 10,  10,  8,  5,  16, 12,  6, 188 },
+    { "Nobilia",   128,  92,  32,  58, 38, 12,  36, 28, 14,  24, 18, 10,  10,  8,  5,  16, 12,  6, 188, false },
     /* 4: Ebon Keep (Moody Gothic Amethyst Purple) */
-    { "Ebon Keep",  88,  42, 134,  36, 16, 62,  30, 18, 46,  20, 12, 32,   8,  6, 10,  12,  6, 20, 186 },
+    { "Ebon Keep",  88,  42, 134,  36, 16, 62,  30, 18, 46,  20, 12, 32,   8,  6, 10,  12,  6, 20, 186, false },
     /* 5: Crustacea (Deep Ocean Teal) */
-    { "Crustacea",  20, 102, 126,   8, 44, 60,  16, 36, 44,  10, 24, 30,   5,  9, 10,   6, 14, 20, 186 },
+    { "Crustacea",  20, 102, 126,   8, 44, 60,  16, 36, 44,  10, 24, 30,   5,  9, 10,   6, 14, 20, 186, false },
     /* 6: Colosseum (Semi-muted Arena Crimson) */
-    { "Colosseum", 124,  32,  46,  54, 12, 20,  40, 16, 20,  26, 10, 14,  10,  6,  7,  18,  6,  8, 188 },
+    { "Colosseum", 124,  32,  46,  54, 12, 20,  40, 16, 20,  26, 10, 14,  10,  6,  7,  18,  6,  8, 188, false },
     /* 7: Ivor Tower (Cool Silver-Slate Obsidian) */
-    { "Ivor Tower", 68,  84, 114,  28, 36, 56,  28, 34, 46,  18, 22, 30,   8,  9, 10,   8, 10, 18, 188 }
+    { "Ivor Tower", 68,  84, 114,  28, 36, 56,  28, 34, 46,  18, 22, 30,   8,  9, 10,   8, 10, 18, 188, false },
+    /* 8: Blossom (Vibrant Rose-Pink Glass) */
+    { "Blossom",   218,  46, 134, 118, 16, 68,  68, 26, 48,  46, 16, 34,  10,  6,  9,  28,  6, 16, 190, false },
+    /* 9: Glacier (Bright Icy Cyan Glass) */
+    { "Glacier",    22, 162, 206,   8, 76,112,  22, 54, 68,  14, 38, 48,   6, 10, 10,   4, 18, 28, 186, false },
+    /* 10: Obsidian (Sleek Smoked Black Glass) */
+    { "Obsidian",   28,  30,  36,  10, 11, 15,  42, 46, 56,  26, 28, 36,   9,  9, 10,   2,  2,  4, 204, false },
+    /* 11: Pearl (Frosted White Glass with Dark Inverted Font) */
+    { "Pearl",     238, 242, 248, 206,214,226,  32, 34, 38,  20, 22, 26,  10, 10, 10,  18, 22, 32, 212, true  }
 };
+
+static inline bool SoeIsLightTheme(SoeDialogTheme theme)
+{
+    int idx = (int)theme;
+    return (idx >= 0 && idx < DIALOG_GLASS_COUNT) ? kGlassPalettes[idx].is_light : false;
+}
 
 static const char *const kDialogThemeNames[DIALOG_THEME_COUNT] = {
     "Omnitopia (Blue)",
@@ -3072,6 +3114,10 @@ static const char *const kDialogThemeNames[DIALOG_THEME_COUNT] = {
     "Crustacea (Teal)",
     "Colosseum (Red)",
     "Ivor Tower (Slate)",
+    "Blossom (Pink)",
+    "Glacier (Cyan)",
+    "Obsidian (Black)",
+    "Pearl (White)",
     "Original (SNES)"
 };
 
@@ -3092,6 +3138,10 @@ static const SoeWinPrefsEntry kWinPrefsEntries[] = {
     { "Crustacea",     0x1994, DIALOG_THEME_CRUSTACEA  },
     { "Colosseum",     0x1994, DIALOG_THEME_COLOSSEUM  },
     { "Ivor Tower",    0x1994, DIALOG_THEME_IVOR_TOWER },
+    { "Blossom",       0x1994, DIALOG_THEME_BLOSSOM    },
+    { "Glacier",       0x1994, DIALOG_THEME_GLACIER    },
+    { "Obsidian",      0x1994, DIALOG_THEME_OBSIDIAN   },
+    { "Pearl",         0x1994, DIALOG_THEME_PEARL      },
     { "Fine Stripes",  0x1934, DIALOG_THEME_ORIGINAL   },
     { "2x2 Grid",      0x1954, DIALOG_THEME_ORIGINAL   },
     { "Starfield",     0x1964, DIALOG_THEME_ORIGINAL   },
@@ -4261,7 +4311,7 @@ static void RenderSlideMenuFrostedGlassHD(uint32_t *pixels, int stride,
     for (int y = 0; y < rh; y++) {
         float t = (rh > 1) ? ((float)y / (float)(rh - 1)) : 0.0f;
         float ts = t * t * (3.0f - 2.0f * t); /* smoothstep */
-        float tint_alpha = 0.73f + 0.04f * ts;
+        float tint_alpha = (pal->is_light ? 0.80f : 0.73f) + 0.04f * ts;
         float inv_alpha = 1.0f - tint_alpha;
 
         /* Curved glass top sheen (quadratic falloff over top 44 px) */
@@ -4409,6 +4459,19 @@ static void GetUiThemeColorsFor(SoeDialogTheme theme, SoeUiThemeColors *out)
     int p_idx = (int)theme;
     if (p_idx < 0 || p_idx >= DIALOG_GLASS_COUNT) p_idx = 0;
     const SoeGlassPalette *pal = &kGlassPalettes[p_idx];
+
+    if (pal->is_light) {
+        out->sel_r = 186; out->sel_g = 206; out->sel_b = 232;
+        out->sel_brd_r = 84; out->sel_brd_g = 118; out->sel_brd_b = 168;
+        out->inact_r = 216; out->inact_g = 222; out->inact_b = 232;
+        out->inact_brd_r = 156; out->inact_brd_g = 166; out->inact_brd_b = 182;
+        out->div_r = 142; out->div_g = 152; out->div_b = 168;
+        out->accent_r = 118; out->accent_g = 134; out->accent_b = 158;
+        out->subtext_col = 0xFF364254u;
+        out->muted_col = 0xFF5A6678u;
+        out->sel_text_col = 0xFF0A1424u;
+        return;
+    }
 
     out->sel_r = ClampByte((pal->top_r * 3) / 2 + 28);
     out->sel_g = ClampByte((pal->top_g * 3) / 2 + 28);
@@ -5211,6 +5274,7 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
     static uint8_t s_bg_fill[224][256];
     static uint8_t s_bg_border[224][256];
     static uint8_t s_bg_col[224][256];
+    static uint8_t s_bg_pal[224][256];
     static uint8_t s_tile_interior[28][32];
     static uint8_t s_tile_hole[28][32];
     static uint8_t s_tile_outside[28][32];
@@ -5221,6 +5285,7 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
     memset(s_bg_fill, 0, (size_t)cap_h * 256);
     memset(s_bg_border, 0, (size_t)cap_h * 256);
     memset(s_bg_col, 0, (size_t)cap_h * 256);
+    memset(s_bg_pal, 0, (size_t)cap_h * 256);
     memset(s_tile_interior, 0, sizeof(s_tile_interior));
     memset(s_tile_hole, 0, sizeof(s_tile_hole));
     memset(s_tile_outside, 0, sizeof(s_tile_outside));
@@ -5267,6 +5332,7 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
             if (col_idx == 0) continue;
 
             s_bg_col[ny][nx] = (uint8_t)col_idx;
+            s_bg_pal[ny][nx] = (uint8_t)pal;
             int stx = nx >> 3;
             if (pal == 0 && col_idx == 3) {
                 s_bg_fill[ny][nx] = 1;
@@ -5429,35 +5495,52 @@ static void SoeRenderProgrammaticDialogs(uint32_t *pixels, int stride, int frame
         }
     }
 
+    SoeDialogTheme active_theme = SoeGetActiveDialogTheme();
     DrawGlassDialogBoxEffects(pixels, stride, frame_w, frame_h, native_x0,
-                              boxes, box_count, SoeGetActiveDialogTheme(), NULL);
+                              boxes, box_count, active_theme, NULL);
 
     DrawDialogHoleForegroundSprites(ppu, pixels, stride, frame_w, frame_h, native_x0, cap_h);
 
     /* Pass 3: Composite Authentic ROM Frame Borders, BG3 Cursors, Original ROM VWF Font & Text Shadows */
+    bool is_light_dialog = SoeIsLightTheme(active_theme);
     for (int ny = 0; ny < cap_h; ny++) {
         const uint32_t *ov_row = &s_bg3_overlay_buf[ny * 256];
         uint32_t *dst_row = pixels + ny * stride;
         for (int nx = 0; nx < 256; nx++) {
             uint32_t ov_px = ov_row[nx];
             if (!ov_px) continue;
-            if (s_bg_fill[ny][nx]) {
-                /* Keep isolated tiny noise outside boxes if any; suppress box fill */
-                if (box_count > 0) {
-                    bool in_box = false;
-                    for (int b = 0; b < box_count; b++) {
-                        if (nx >= boxes[b].ix0 && nx < boxes[b].ix1 &&
-                            ny >= boxes[b].iy0 && ny < boxes[b].iy1) {
-                            in_box = true;
-                            break;
-                        }
+            bool in_box = false;
+            if (box_count > 0) {
+                for (int b = 0; b < box_count; b++) {
+                    if (nx >= boxes[b].ix0 && nx < boxes[b].ix1 &&
+                        ny >= boxes[b].iy0 && ny < boxes[b].iy1) {
+                        in_box = true;
+                        break;
                     }
-                    if (in_box) continue;
                 }
+            }
+            if (s_bg_fill[ny][nx] && in_box) {
+                /* Keep isolated tiny noise outside boxes if any; suppress box fill */
+                continue;
             }
             if (s_bg_col[ny][nx]) {
                 int fx = native_x0 + nx;
-                if (fx >= 0 && fx < frame_w) dst_row[fx] = ov_px;
+                if (fx >= 0 && fx < frame_w) {
+                    uint32_t out_px = ov_px;
+                    if (is_light_dialog && in_box) {
+                        if (s_bg_pal[ny][nx] == 0) {
+                            /* Dark inverted ROM VWF dialog font for Pearl (White) glass */
+                            int pr = (int)((ov_px >> 16) & 0xFFu);
+                            int pg = (int)((ov_px >> 8) & 0xFFu);
+                            int pb = (int)(ov_px & 0xFFu);
+                            int luma = (pr * 77 + pg * 150 + pb * 29) >> 8;
+                            out_px = (luma >= 128) ? 0xFF141822u : 0xFFF4F8FFu;
+                        } else {
+                            out_px = SoeAdaptColorForLightGlass(ov_px);
+                        }
+                    }
+                    dst_row[fx] = out_px;
+                }
             }
         }
     }
@@ -15447,8 +15530,10 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
     GetUiThemeColors(&tc);
 
     /* 4. Render Slide-Out Menu Drawer (Dedicated Smooth High-Def Frosted Glass) */
+    bool active_light_theme = SoeIsLightTheme(SoeGetActiveDialogTheme());
     if (s_anim_x > -menu_w) {
         s_draw_full_font = s_menu_full_font;
+        s_draw_light_bg_text = active_light_theme;
         int drawer_x = (int)s_anim_x;
         int drawer_w = (int)menu_w;
         int rx0 = (drawer_x < 0) ? 0 : drawer_x;
@@ -15456,7 +15541,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         if (rx1 > frame_w) rx1 = frame_w;
 
         if (rx1 > rx0) {
-            int p_idx = (int)s_dialog_theme;
+            int p_idx = (int)SoeGetActiveDialogTheme();
             if (p_idx < 0 || p_idx >= DIALOG_GLASS_COUNT) p_idx = 0;
             const SoeGlassPalette *pal = &kGlassPalettes[p_idx];
             RenderSlideMenuFrostedGlassHD(pixels, stride, frame_w, frame_h,
@@ -16530,6 +16615,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         DrawSmallText(pixels, stride, frame_h, foot_x, frame_h - (s_menu_full_font ? 19 : 20),
                       footer_text, tc.subtext_col);
         s_draw_full_font = false;
+        s_draw_light_bg_text = false;
     } else {
         /*
          * 10-Second Startup Hotkey Hint Tabs ("Menu [...]" & "Debug [...]"):
@@ -16550,6 +16636,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 l_off = -(t * l_w) / 60;
                 r_off = (t * r_w) / 60;
             }
+            s_draw_light_bg_text = active_light_theme;
             /* Left tab */
             int lx = l_off;
             DrawSemiTransparentRect(pixels, stride, frame_h, lx, 7, l_w, 13,
@@ -16565,6 +16652,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             DrawSemiTransparentRect(pixels, stride, frame_h, rx, 7, 2, 13,
                                     tc.accent_r, tc.accent_g, tc.accent_b, btn_alpha);
             DrawSmallText(pixels, stride, frame_h, rx + 5, 10, right_tab, 0xFFFFFFFF);
+            s_draw_light_bg_text = false;
         }
     }
 
@@ -16583,6 +16671,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
     }
     bool dbg_stack = s_debug_overlay || s_dbg_slide > 0.0f;
     if (dbg_stack || (PB_EDIT_ACTIVE && s_anim_x <= -menu_w + 1.0f)) {
+        s_draw_light_bg_text = active_light_theme;
         int badge_x, badge_y, badge_w, badge_h, text_x, text_y;
         char badge_buf[24];
         GetMapBadgeLayout(frame_w, loaded_map, pb_val,
@@ -16727,12 +16816,14 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 DrawSmallText(pixels, stride, frame_h, picker_x + 13, r1_y + 1, "[1] Widescreen", tc.subtext_col);
             }
         }
+        s_draw_light_bg_text = false;
     }
 
     /* 6. Render Floating Upper-Right Corner Debug Window (Active Theme + Ornate In-Game Frame) */
     if (dbg_stack) {
         const int kDbgPanelAlphaBoost = 0;
         if (GetDebugToolsSlideFactor() > 0.001f) {
+        s_draw_light_bg_text = active_light_theme;
         int dbg_x, dbg_y, dbg_w, dbg_h;
         GetDebugWindowRect(frame_w, &dbg_x, &dbg_y, &dbg_w, &dbg_h);
 
@@ -16860,6 +16951,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             DrawSmallText(pixels, stride, frame_h, dbg_x + (dbg_w - dfw) / 2, dbg_foot_y,
                           dbg_foot, tc.subtext_col);
         }
+        s_draw_light_bg_text = false;
         }
 
         /* 6a-m7. Render Mode 7 Scenes Sub-Window to the left of Debug Tools */
@@ -17312,6 +17404,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
 
         /* 6c. Render warning confirmation modal above Debug Tools & Jukebox for "Give Everything" */
         if (s_give_all_confirm_open) {
+            s_draw_light_bg_text = active_light_theme;
             int dlg_x, dlg_y, dlg_w, dlg_h;
             GetGiveAllConfirmRect(frame_w, frame_h, &dlg_x, &dlg_y, &dlg_w, &dlg_h);
 
@@ -17370,12 +17463,14 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
             DrawSmallText(pixels, stride, frame_h,
                           dlg_x + (dlg_w - MeasureSmallText(c_foot)) / 2, dlg_y + 85,
                           c_foot, tc.subtext_col);
+            s_draw_light_bg_text = false;
         }
     }
 
     if (s_state_toast[0] && SDL_GetTicks64() < s_state_toast_until_ms) {
         SoeUiThemeColors toast_tc;
         GetUiThemeColors(&toast_tc);
+        s_draw_light_bg_text = active_light_theme;
         int tw = MeasureSmallText(s_state_toast);
         int box_w = tw + 16;
         int box_h = 15;
@@ -17386,6 +17481,7 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         DrawRectOutline(pixels, stride, frame_h, box_x, box_y, box_w, box_h,
                         toast_tc.sel_brd_r, toast_tc.sel_brd_g, toast_tc.sel_brd_b, 235);
         DrawSmallText(pixels, stride, frame_h, box_x + 8, box_y + 4, s_state_toast, 0xFFFFFFFF);
+        s_draw_light_bg_text = false;
     }
 
     if (s_pending_screenshot) {

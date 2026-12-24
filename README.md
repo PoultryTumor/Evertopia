@@ -19,6 +19,14 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+### v1.3.1
+- **4 New Glass Dialog & Menu Color Themes (with Dark Inverted Font for White Glass):**
+  - Added **Blossom (Pink)** (vibrant rose-pink), **Glacier (Cyan)** (bright icy cyan), **Obsidian (Black)** (smoked black glass), and **Pearl (White)** (frosted white glass) immediately after `Ivor Tower (Slate)` and before the legacy SNES patterns across **Settings → Game → Dialog Box Theme**, in-game **Window Prefs**, and all 8 `Languages/*.txt` localization files.
+  - Added dynamic **dark/inverted ROM font rendering** for `Pearl (White)` across both in-game Mode-1 BG3 dialog boxes (`SoeRenderProgrammaticDialogs`) and the slide-out Settings menu, startup hint tabs, Debug Tools, confirmation modals, and toasts (`DrawSmallText` + light-glass UI palette), rendering crisp dark charcoal ink with a subtle white bevel highlight while keeping ornate ROM frame borders untouched.
+- **Linux Setup Pack Packaging Fix (Issue #11):**
+  - Rebuilt the Linux x64 Setup Pack from a clean committed source tree so `src/soe_cyrillic_font.h` (and `Languages/`) are properly included in the release archive, fixing the `'soe_cyrillic_font.h' file not found` compile error during "Generate & rebuild" (including via QuiverLauncher).
+- **Desktop Platforms Updated (`v1.3.1`):** Rebuilt and published Linux x64 Setup Pack.
+
 ### v1.3.0
 - **Multi-Language Support (8 Languages) & Launcher Language Selector:**
   - Added a **Language** dropdown button directly under (and aligned with) **SPC Jukebox** in the launcher top bar (`launcher_imgui.cpp`), immediately switching all launcher and in-game UI text on click and saving the selection to `Configs/language.cfg` for startup loading.
