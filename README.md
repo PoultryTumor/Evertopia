@@ -19,6 +19,22 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 
 ## What's New
 
+> **QuiverLauncher & Linux First-Run Tips:** On first launch (manually or via **QuiverLauncher**), Evertopia runs a one-time **Generate & rebuild** step using your legally owned *Secret of Evermore* (USA) ROM to generate and compile the game locally. Most regular Linux desktop installs ship runtime graphics/audio libraries without the `-dev` headers needed to build SDL3 from source—if CMake reports missing X11/Wayland libraries, install them once and retry:
+> - **Ubuntu / Linux Mint / Debian:** `sudo apt install libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libgl-dev libasound2-dev libpulse-dev` *(or `sudo apt install libsdl3-dev` if available)*
+> - **Fedora:** `sudo dnf install libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXfixes-devel libXi-devel libXScrnSaver-devel libXtst-devel mesa-libGL-devel alsa-lib-devel pulseaudio-libs-devel` *(or `SDL3-devel`)*
+> - **Arch / SteamOS:** `sudo pacman -S libx11 libxext libxrandr libxcursor libxfixes libxi libxss libxtst mesa alsa-lib libpulse` *(or `sdl3`)*
+>
+> If a previous configure failed before installing those packages, delete the stale `build/` folder inside your Evertopia/QuiverLauncher app directory (e.g. `rm -rf ~/.local/share/com.quiverlauncher.app/apps/SecretOfEvermore-Evertopia/build`) and click **Generate & rebuild...** again.
+
+### v1.3.2
+- **Issues with QuiverLauncher & Linux Setup Pack Fixed (Issue #11):**
+  - Rebuilt the Linux x64 Setup Pack with **both OpenGL GLX and EGL** enabled in SDL3 and added an automatic `SDL_HINT_VIDEO_FORCE_EGL` fallback in `recomp-ui/src/common/launcher_platform_sdl3.c`, fixing the bug where the launcher failed to open on Linux X11/XWayland and fell through to the *"This is a setup build with no recompiled game code"* popup.
+  - Verified and fixed Setup Pack packaging so `src/soe_cyrillic_font.h`, `Languages/`, and `mods/` are cleanly included in the release archives, resolving the `'soe_cyrillic_font.h' file not found` compile error during **Generate & rebuild** in QuiverLauncher and standalone Linux installs.
+- **4 New Glass Dialog & Menu Color Themes (with Dark Inverted Font for White Glass):**
+  - Added **Blossom (Pink)** (vibrant rose-pink), **Glacier (Cyan)** (bright icy cyan), **Obsidian (Black)** (smoked black glass), and **Pearl (White)** (frosted white glass) immediately after `Ivor Tower (Slate)` and before the legacy SNES patterns across **Settings → Game → Dialog Box Theme**, in-game **Window Prefs**, and all 8 `Languages/*.txt` localization files.
+  - Added dynamic **dark/inverted ROM font rendering** for `Pearl (White)` across in-game Mode-1 BG3 dialog boxes (`SoeRenderProgrammaticDialogs`), the slide-out Settings menu, startup hint tabs, Debug Tools, confirmation modals, and toasts (`DrawSmallText` + light-glass UI palette), rendering crisp dark charcoal ink with a subtle white bevel highlight while keeping ornate ROM frame borders untouched.
+- **Desktop Platforms Updated (`v1.3.2`):** Rebuilt and published Linux x64 and Windows x64 Setup Packs (ready for both QuiverLauncher and standalone installs).
+
 ### v1.3.1
 - **4 New Glass Dialog & Menu Color Themes (with Dark Inverted Font for White Glass):**
   - Added **Blossom (Pink)** (vibrant rose-pink), **Glacier (Cyan)** (bright icy cyan), **Obsidian (Black)** (smoked black glass), and **Pearl (White)** (frosted white glass) immediately after `Ivor Tower (Slate)` and before the legacy SNES patterns across **Settings → Game → Dialog Box Theme**, in-game **Window Prefs**, and all 8 `Languages/*.txt` localization files.
