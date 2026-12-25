@@ -3396,22 +3396,24 @@ static void SoeSaveDebugConfig(void)
     FILE *f = fopen("Configs/soe_debug.cfg", "w");
     if (!f) return;
     fprintf(f, "{\n");
-    fprintf(f, "  \"inf_hp\": %d,\n", s_inf_hp_active ? 1 : 0);
-    fprintf(f, "  \"inf_stamina\": %d,\n", s_inf_stamina_active ? 1 : 0);
-    fprintf(f, "  \"one_hit_ko\": %d,\n", s_one_hit_ko_active ? 1 : 0);
-    fprintf(f, "  \"walk_walls\": %d,\n", s_walk_walls_active ? 1 : 0);
-    fprintf(f, "  \"exp_2x\": %d,\n", s_exp_2x_active ? 1 : 0);
     fprintf(f, "  \"fix_silver_sheath\": %d,\n", s_fix_silver_sheath ? 1 : 0);
     fprintf(f, "  \"fix_atlas_underflow\": %d,\n", s_fix_atlas_underflow ? 1 : 0);
     fprintf(f, "  \"fix_dog_leveling\": %d,\n", s_fix_dog_leveling ? 1 : 0);
-    fprintf(f, "  \"fix_softlocks\": %d,\n", s_fix_softlocks ? 1 : 0);
-    fprintf(f, "  \"jukebox_keep_song\": %d\n", s_jukebox_lock_song ? 1 : 0);
+    fprintf(f, "  \"fix_softlocks\": %d\n", s_fix_softlocks ? 1 : 0);
     fprintf(f, "}\n");
     fclose(f);
 }
 
 static void SoeLoadDebugConfig(void)
 {
+    /* Debug cheats are session-only and never loaded from disk. */
+    s_inf_hp_active = false;
+    s_inf_stamina_active = false;
+    s_one_hit_ko_active = false;
+    s_walk_walls_active = false;
+    s_exp_2x_active = false;
+    s_jukebox_lock_song = true;
+
     FILE *f = fopen("Configs/soe_debug.cfg", "r");
     if (!f) {
         SoeSaveDebugConfig();
@@ -3420,16 +3422,10 @@ static void SoeLoadDebugConfig(void)
     char line[256];
     while (fgets(line, sizeof(line), f)) {
         int val = 0;
-        if (sscanf(line, " \"inf_hp\": %d", &val) == 1) s_inf_hp_active = (val != 0);
-        else if (sscanf(line, " \"inf_stamina\": %d", &val) == 1) s_inf_stamina_active = (val != 0);
-        else if (sscanf(line, " \"one_hit_ko\": %d", &val) == 1) s_one_hit_ko_active = (val != 0);
-        else if (sscanf(line, " \"walk_walls\": %d", &val) == 1) s_walk_walls_active = (val != 0);
-        else if (sscanf(line, " \"exp_2x\": %d", &val) == 1) s_exp_2x_active = (val != 0);
-        else if (sscanf(line, " \"fix_silver_sheath\": %d", &val) == 1) s_fix_silver_sheath = (val != 0);
+        if (sscanf(line, " \"fix_silver_sheath\": %d", &val) == 1) s_fix_silver_sheath = (val != 0);
         else if (sscanf(line, " \"fix_atlas_underflow\": %d", &val) == 1) s_fix_atlas_underflow = (val != 0);
         else if (sscanf(line, " \"fix_dog_leveling\": %d", &val) == 1) s_fix_dog_leveling = (val != 0);
         else if (sscanf(line, " \"fix_softlocks\": %d", &val) == 1) s_fix_softlocks = (val != 0);
-        else if (sscanf(line, " \"jukebox_keep_song\": %d", &val) == 1) s_jukebox_lock_song = (val != 0);
     }
     fclose(f);
 }
@@ -6238,7 +6234,6 @@ static void ToggleJukeboxLockSong(void)
         snprintf(s_debug_toast, sizeof(s_debug_toast), "Jukebox: Keep Song OFF");
     }
     SoeSyncJukeboxRomPatches();
-    SoeSaveDebugConfig();
     s_debug_toast_timer = 90;
 }
 
@@ -10777,21 +10772,18 @@ static void AdjustDebugOption(int option_index, int direction)
         break;
     case DBG_INF_HP:
         s_inf_hp_active = !s_inf_hp_active;
-        SoeSaveDebugConfig();
         snprintf(s_debug_toast, sizeof(s_debug_toast), "Infinite HP: %s",
                  s_inf_hp_active ? "On" : "Off");
         s_debug_toast_timer = 90;
         break;
     case DBG_INF_STAMINA:
         s_inf_stamina_active = !s_inf_stamina_active;
-        SoeSaveDebugConfig();
         snprintf(s_debug_toast, sizeof(s_debug_toast), "Infinite Stamina: %s",
                  s_inf_stamina_active ? "On" : "Off");
         s_debug_toast_timer = 90;
         break;
     case DBG_ONE_HIT_KO:
         s_one_hit_ko_active = !s_one_hit_ko_active;
-        SoeSaveDebugConfig();
         if (s_one_hit_ko_active) {
             uint16_t cur_atk = (uint16_t)(g_ram[0x0A3F] | (g_ram[0x0A40] << 8));
             if (cur_atk < 900) s_orig_boy_atk = cur_atk;
@@ -10813,14 +10805,12 @@ static void AdjustDebugOption(int option_index, int direction)
         break;
     case DBG_WALK_WALLS:
         s_walk_walls_active = !s_walk_walls_active;
-        SoeSaveDebugConfig();
         snprintf(s_debug_toast, sizeof(s_debug_toast), "Walk Walls: %s",
                  s_walk_walls_active ? "On" : "Off");
         s_debug_toast_timer = 90;
         break;
     case DBG_EXP_2X:
         s_exp_2x_active = !s_exp_2x_active;
-        SoeSaveDebugConfig();
         snprintf(s_debug_toast, sizeof(s_debug_toast), "Double EXP (2x): %s",
                  s_exp_2x_active ? "On" : "Off");
         s_debug_toast_timer = 90;

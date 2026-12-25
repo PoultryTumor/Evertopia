@@ -26,6 +26,9 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 >
 > If a previous configure failed before installing those packages, delete the stale `build/` folder inside your Evertopia/QuiverLauncher app directory (e.g. `rm -rf ~/.local/share/com.quiverlauncher.app/apps/SecretOfEvermore-Evertopia/build`) and click **Generate & rebuild...** again.
 
+### v1.3.3
+- Fixes
+
 ### v1.3.2
 - **Issues with QuiverLauncher & Linux Setup Pack Fixed (Issue #11):**
   - Rebuilt the Linux x64 Setup Pack with **both OpenGL GLX and EGL** enabled in SDL3 and added an automatic `SDL_HINT_VIDEO_FORCE_EGL` fallback in `recomp-ui/src/common/launcher_platform_sdl3.c`, fixing the bug where the launcher failed to open on Linux X11/XWayland and fell through to the *"This is a setup build with no recompiled game code"* popup.
