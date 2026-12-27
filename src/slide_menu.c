@@ -782,6 +782,59 @@ typedef enum {
 } SoeResetConfirmKind;
 static SoeResetConfirmKind s_reset_confirm = RESET_CONFIRM_NONE;
 static int s_reset_confirm_choice = 1; /* 0 = Yes, 1 = No */
+static bool s_theme_picker_open = false;
+static int s_theme_picker_cursor = 0;
+
+typedef enum {
+    OPT_PICKER_NONE = 0,
+    OPT_PICKER_WIDESCREEN,
+    OPT_PICKER_ASPECT_RATIO,
+    OPT_PICKER_WINDOW_SCALE,
+    OPT_PICKER_VSYNC,
+    OPT_PICKER_SOUNDTRACK_PACK,
+    OPT_PICKER_AUDIO_FREQ,
+    OPT_PICKER_AUDIO_SAMPLES,
+    OPT_PICKER_CRT_PRESET,
+    OPT_PICKER_CRT_DENSITY,
+    OPT_PICKER_CRT_OPACITY,
+    OPT_PICKER_CRT_MASK,
+    OPT_PICKER_CRT_BLOOM,
+    OPT_PICKER_CRT_VIGNETTE,
+    OPT_PICKER_BLOOM_PRESET,
+    OPT_PICKER_BLOOM_INTENSITY,
+    OPT_PICKER_BLOOM_THRESHOLD,
+    OPT_PICKER_BLOOM_RADIUS,
+    OPT_PICKER_BLOOM_BLEND,
+    OPT_PICKER_BLOOM_TINT
+} SoeOptionPickerKind;
+
+static SoeOptionPickerKind s_opt_picker_kind = OPT_PICKER_NONE;
+static int s_opt_picker_cursor = 0;
+static int s_opt_picker_scroll = 0;
+static const char *const kWidescreenOptionNames[SOE_WS_COUNT] = {
+    "16:9 Widescreen",
+    "21:9 Ultrawide",
+    "Off (4:3 Standard)"
+};
+static const char *const kAspectRatioOptionNames[3] = {
+    "4:3 CRT TV",
+    "8:7 Square",
+    "1:1 Pixel"
+};
+static const char *const kWindowScaleOptionNames[5] = {
+    "1x Native",
+    "2x Native",
+    "3x Native",
+    "4x Native",
+    "Fullscreen"
+};
+static const char *const kVsyncOptionNames[3] = {
+    "Off",
+    "On",
+    "Adaptive"
+};
+static const uint16_t kAudioFreqValues[4] = { 22050, 32040, 44100, 48000 };
+static const uint16_t kAudioSampleValues[4] = { 256, 512, 1024, 2048 };
 static int s_tab_selected_row[TAB_COUNT] = {0}; /* Per-tab selected row */
 static int s_dbg_selected_row = 0;
 static bool s_event_filter_installed = false;
@@ -4836,6 +4889,493 @@ static void GetGiveAllConfirmRect(int frame_w, int frame_h,
     if (out_y) *out_y = y;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
+}
+
+static void GetThemePickerLayout(int frame_w, int frame_h,
+                                 int *out_x, int *out_y, int *out_w, int *out_h,
+                                 int *out_top_div_y, int *out_start_y, int *out_row_h,
+                                 int *out_bot_div_y, int *out_foot_y)
+{
+    bool prev_ff = s_draw_full_font;
+    s_draw_full_font = false;
+
+    int max_w = MeasureSmallText("< Dialog Theme (11/11) >") + 32;
+    int foot_w = MeasureSmallText("A:Set  L/R:Frame  B:Close") + 28;
+    if (foot_w > max_w) max_w = foot_w;
+    for (int i = 0; i < DIALOG_THEME_COUNT; i++) {
+        int tw = MeasureSmallText(kDialogThemeNames[i]) + 44;
+        if (tw > max_w) max_w = tw;
+    }
+    s_draw_full_font = prev_ff;
+
+    if (max_w < 168) max_w = 168;
+    int w = ((max_w + 7) / 8) * 8;
+    int max_frame_w = ((frame_w - 16) / 8) * 8;
+    if (max_frame_w < 128) max_frame_w = 128;
+    if (w > max_frame_w) w = max_frame_w;
+
+    int row_h = 11;
+    int h = 192; /* 24 x 8px tiles: fits all 13 themes with header, footer & ornate frame */
+    int x = (frame_w - w) / 2;
+    int y = (frame_h - h) / 2;
+    if (x < 4) x = 4;
+    if (y < 4) y = 4;
+
+    if (out_x) *out_x = x;
+    if (out_y) *out_y = y;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    if (out_top_div_y) *out_top_div_y = y + 18;
+    if (out_start_y)   *out_start_y   = y + 22;
+    if (out_row_h)     *out_row_h     = row_h;
+    if (out_bot_div_y) *out_bot_div_y = y + 22 + DIALOG_THEME_COUNT * row_h + 2;
+    if (out_foot_y)    *out_foot_y    = y + 22 + DIALOG_THEME_COUNT * row_h + 7;
+}
+
+static void ApplySelectedDialogTheme(SoeDialogTheme theme)
+{
+    if ((int)theme < 0 || (int)theme >= DIALOG_THEME_COUNT) {
+        theme = DIALOG_THEME_OMNITOPIA;
+    }
+    s_dialog_theme = theme;
+    s_solid_dialog_bg = (s_dialog_theme != DIALOG_THEME_ORIGINAL);
+    if (s_dialog_theme == DIALOG_THEME_ORIGINAL &&
+        (uint16_t)(g_ram[0x0B15] | (g_ram[0x0B16] << 8)) == 0x1994u) {
+        /* Default back to classic checkerboard when switching to Original via quick menu */
+        g_ram[0x0B15] = 0x44;
+        g_ram[0x0B16] = 0x19;
+    }
+    SoeSaveDialogConfig();
+}
+
+static uint16_t GetLoadedMapId(void);
+
+static void StepDialogFrame(int direction)
+{
+    int idx = (int)(ReadLe16(&g_ram[0x0B17]) & 0x1Eu) / 2;
+    if (idx < 0 || idx > 10) idx = 0;
+    idx = (idx + direction + 11) % 11;
+    uint16_t new_frame_idx = (uint16_t)(idx * 2);
+
+    g_ram[0x0B17] = (uint8_t)(new_frame_idx & 0xFFu);
+    g_ram[0x0B18] = (uint8_t)((new_frame_idx >> 8) & 0xFFu);
+
+    /* Mirror $8C:AC16: upload border palette & tiles directly to PPU during Mode-1 gameplay */
+    if (g_snes && g_snes->ppu && g_snes->cart && g_snes->cart->rom &&
+        g_snes->cart->romSize >= 0x0DAC90u) {
+        Ppu *ppu = g_snes->ppu;
+        uint16_t cur_map = GetLoadedMapId();
+        bool is_mode1 = ((ppu->bgmode & 0x07) == 1);
+        if (is_mode1 && cur_map != 0 && cur_map != 97) {
+            const uint8_t *rom = g_snes->cart->rom;
+            uint16_t tile_base = ReadLe16(&rom[0x0CAC5Eu + new_frame_idx]);
+            uint16_t pal_off   = ReadLe16(&rom[0x0CAC74u + new_frame_idx]);
+            if ((uint32_t)tile_base + 0xA0u <= 0x10000u && (uint32_t)pal_off + 8u <= 0x10000u) {
+                for (int i = 0; i < 4; i++) {
+                    ppu->cgram[4 + i] = ReadLe16(&rom[0x040000u + pal_off + (uint32_t)i * 2u]);
+                }
+                for (int w = 0; w < 0x50; w++) {
+                    ppu->vram[(0x0B80 + w) & 0x7FFF] =
+                        ReadLe16(&rom[0x040000u + tile_base + (uint32_t)w * 2u]);
+                }
+                for (int w = 0; w < 8; w++) {
+                    ppu->vram[(0x1F40 + w) & 0x7FFF] =
+                        ReadLe16(&rom[0x040000u + tile_base + 0x60u + (uint32_t)w * 2u]);
+                }
+            }
+        }
+    }
+}
+
+static void OpenThemePicker(void)
+{
+    s_theme_picker_open = true;
+    s_theme_picker_cursor = (int)s_dialog_theme;
+    if (s_theme_picker_cursor < 0 || s_theme_picker_cursor >= DIALOG_THEME_COUNT) {
+        s_theme_picker_cursor = 0;
+    }
+}
+
+static const char *GetOptionPickerTitle(SoeOptionPickerKind kind)
+{
+    switch (kind) {
+    case OPT_PICKER_WIDESCREEN:      return "Widescreen Aspect Ratio";
+    case OPT_PICKER_ASPECT_RATIO:    return "Display Aspect Mode";
+    case OPT_PICKER_WINDOW_SCALE:    return "Window Scaling";
+    case OPT_PICKER_VSYNC:           return "VSync";
+    case OPT_PICKER_SOUNDTRACK_PACK: return "Soundtrack Pack";
+    case OPT_PICKER_AUDIO_FREQ:      return "Audio Sample Rate";
+    case OPT_PICKER_AUDIO_SAMPLES:   return "Audio Buffer Size";
+    case OPT_PICKER_CRT_PRESET:      return "CRT Emulation Preset";
+    case OPT_PICKER_CRT_DENSITY:     return "Scanline Density";
+    case OPT_PICKER_CRT_OPACITY:     return "Scanline Opacity";
+    case OPT_PICKER_CRT_MASK:        return "Phosphor Shadow Mask";
+    case OPT_PICKER_CRT_BLOOM:       return "Luminance Boost";
+    case OPT_PICKER_CRT_VIGNETTE:    return "CRT Tube Vignette";
+    case OPT_PICKER_BLOOM_PRESET:    return "Bloom Effect Preset";
+    case OPT_PICKER_BLOOM_INTENSITY: return "Bloom Glow Intensity";
+    case OPT_PICKER_BLOOM_THRESHOLD: return "Luminance Glow Cutoff";
+    case OPT_PICKER_BLOOM_RADIUS:    return "Bloom Blur Radius";
+    case OPT_PICKER_BLOOM_BLEND:     return "Glow Blending Mode";
+    case OPT_PICKER_BLOOM_TINT:      return "Atmosphere Color Tint";
+    default:                         return "Select Option";
+    }
+}
+
+static int GetOptionPickerItemCount(SoeOptionPickerKind kind)
+{
+    switch (kind) {
+    case OPT_PICKER_WIDESCREEN:      return SOE_WS_COUNT;
+    case OPT_PICKER_ASPECT_RATIO:    return 3;
+    case OPT_PICKER_WINDOW_SCALE:    return 5;
+    case OPT_PICKER_VSYNC:           return 3;
+    case OPT_PICKER_SOUNDTRACK_PACK: {
+        int n = SoeCustomMusicGetPackCount();
+        return (n > 0) ? n : 2;
+    }
+    case OPT_PICKER_AUDIO_FREQ:      return 4;
+    case OPT_PICKER_AUDIO_SAMPLES:   return 4;
+    case OPT_PICKER_CRT_PRESET:      return CRT_PRESET_COUNT;
+    case OPT_PICKER_CRT_DENSITY:     return CRT_DENSITY_COUNT;
+    case OPT_PICKER_CRT_OPACITY:     return CRT_OPACITY_COUNT;
+    case OPT_PICKER_CRT_MASK:        return CRT_MASK_COUNT;
+    case OPT_PICKER_CRT_BLOOM:       return CRT_BLOOM_COUNT;
+    case OPT_PICKER_CRT_VIGNETTE:    return CRT_VIGNETTE_COUNT;
+    case OPT_PICKER_BLOOM_PRESET:    return BLOOM_PRESET_COUNT;
+    case OPT_PICKER_BLOOM_INTENSITY: return BLOOM_INTENSITY_COUNT;
+    case OPT_PICKER_BLOOM_THRESHOLD: return BLOOM_THRESH_COUNT;
+    case OPT_PICKER_BLOOM_RADIUS:    return BLOOM_RADIUS_COUNT;
+    case OPT_PICKER_BLOOM_BLEND:     return BLOOM_BLEND_COUNT;
+    case OPT_PICKER_BLOOM_TINT:      return BLOOM_TINT_COUNT;
+    default:                         return 0;
+    }
+}
+
+static void GetOptionPickerItemLabel(SoeOptionPickerKind kind, int idx, char *buf, size_t buf_sz)
+{
+    if (!buf || buf_sz == 0) return;
+    buf[0] = '\0';
+    switch (kind) {
+    case OPT_PICKER_WIDESCREEN:
+        if (idx >= 0 && idx < SOE_WS_COUNT) snprintf(buf, buf_sz, "%s", kWidescreenOptionNames[idx]);
+        break;
+    case OPT_PICKER_ASPECT_RATIO:
+        if (idx >= 0 && idx < 3) snprintf(buf, buf_sz, "%s", kAspectRatioOptionNames[idx]);
+        break;
+    case OPT_PICKER_WINDOW_SCALE:
+        if (idx >= 0 && idx < 5) snprintf(buf, buf_sz, "%s", kWindowScaleOptionNames[idx]);
+        break;
+    case OPT_PICKER_VSYNC:
+        if (idx >= 0 && idx < 3) snprintf(buf, buf_sz, "%s", kVsyncOptionNames[idx]);
+        break;
+    case OPT_PICKER_SOUNDTRACK_PACK: {
+        int pcnt = SoeCustomMusicGetPackTrackCount(idx);
+        if (idx == 1) {
+            snprintf(buf, buf_sz, "Original (SPC)");
+        } else if (idx == 0) {
+            snprintf(buf, buf_sz, SoeTr("Default (%d)"), pcnt);
+        } else {
+            const char *pname = SoeCustomMusicGetPackDisplayName(idx);
+            if (!pname) pname = "Pack";
+            snprintf(buf, buf_sz, "%.24s%s (%d)", pname, strlen(pname) > 24 ? ".." : "", pcnt);
+        }
+        break;
+    }
+    case OPT_PICKER_AUDIO_FREQ:
+        if (idx >= 0 && idx < 4) snprintf(buf, buf_sz, SoeTr("%u Hz"), (unsigned)kAudioFreqValues[idx]);
+        break;
+    case OPT_PICKER_AUDIO_SAMPLES:
+        if (idx >= 0 && idx < 4) snprintf(buf, buf_sz, SoeTr("%u samples"), (unsigned)kAudioSampleValues[idx]);
+        break;
+    case OPT_PICKER_CRT_PRESET:
+        if (idx >= 0 && idx < CRT_PRESET_COUNT) snprintf(buf, buf_sz, "%s", kCrtPresetNames[idx]);
+        break;
+    case OPT_PICKER_CRT_DENSITY:
+        if (idx >= 0 && idx < CRT_DENSITY_COUNT) snprintf(buf, buf_sz, "%s", kCrtDensityNames[idx]);
+        break;
+    case OPT_PICKER_CRT_OPACITY:
+        if (idx >= 0 && idx < CRT_OPACITY_COUNT) snprintf(buf, buf_sz, "%s", kCrtOpacityNames[idx]);
+        break;
+    case OPT_PICKER_CRT_MASK:
+        if (idx >= 0 && idx < CRT_MASK_COUNT) snprintf(buf, buf_sz, "%s", kCrtMaskNames[idx]);
+        break;
+    case OPT_PICKER_CRT_BLOOM:
+        if (idx >= 0 && idx < CRT_BLOOM_COUNT) snprintf(buf, buf_sz, "%s", kCrtBloomNames[idx]);
+        break;
+    case OPT_PICKER_CRT_VIGNETTE:
+        if (idx >= 0 && idx < CRT_VIGNETTE_COUNT) snprintf(buf, buf_sz, "%s", kCrtVignetteNames[idx]);
+        break;
+    case OPT_PICKER_BLOOM_PRESET:
+        if (idx >= 0 && idx < BLOOM_PRESET_COUNT) snprintf(buf, buf_sz, "%s", kBloomPresetNames[idx]);
+        break;
+    case OPT_PICKER_BLOOM_INTENSITY:
+        if (idx >= 0 && idx < BLOOM_INTENSITY_COUNT) snprintf(buf, buf_sz, "%s", kBloomIntensityNames[idx]);
+        break;
+    case OPT_PICKER_BLOOM_THRESHOLD:
+        if (idx >= 0 && idx < BLOOM_THRESH_COUNT) snprintf(buf, buf_sz, "%s", kBloomThreshNames[idx]);
+        break;
+    case OPT_PICKER_BLOOM_RADIUS:
+        if (idx >= 0 && idx < BLOOM_RADIUS_COUNT) snprintf(buf, buf_sz, "%s", kBloomRadiusNames[idx]);
+        break;
+    case OPT_PICKER_BLOOM_BLEND:
+        if (idx >= 0 && idx < BLOOM_BLEND_COUNT) snprintf(buf, buf_sz, "%s", kBloomBlendNames[idx]);
+        break;
+    case OPT_PICKER_BLOOM_TINT:
+        if (idx >= 0 && idx < BLOOM_TINT_COUNT) snprintf(buf, buf_sz, "%s", kBloomTintNames[idx]);
+        break;
+    default:
+        break;
+    }
+}
+
+static int GetOptionPickerActiveIndex(SoeOptionPickerKind kind)
+{
+    switch (kind) {
+    case OPT_PICKER_WIDESCREEN:      return (int)s_ws_mode;
+    case OPT_PICKER_ASPECT_RATIO:    return (g_config.display_aspect >= 0 && g_config.display_aspect < 3) ? g_config.display_aspect : 0;
+    case OPT_PICKER_WINDOW_SCALE: {
+        if (g_config.fullscreen) return 4;
+        int cur = snesrecomp_get_window_scale();
+        return (cur >= 1 && cur <= 4) ? (cur - 1) : 3;
+    }
+    case OPT_PICKER_VSYNC: {
+        int vs = snesrecomp_get_vsync();
+        return (vs >= 0 && vs < 3) ? vs : 1;
+    }
+    case OPT_PICKER_SOUNDTRACK_PACK: return SoeCustomMusicGetActivePackIndex();
+    case OPT_PICKER_AUDIO_FREQ:
+        for (int r = 0; r < 4; r++) {
+            if (g_config.audio_freq == kAudioFreqValues[r]) return r;
+        }
+        return 3;
+    case OPT_PICKER_AUDIO_SAMPLES:
+        for (int s = 0; s < 4; s++) {
+            if (g_config.audio_samples == kAudioSampleValues[s]) return s;
+        }
+        return 1;
+    case OPT_PICKER_CRT_PRESET:      return (int)s_crt_preset;
+    case OPT_PICKER_CRT_DENSITY:     return (int)s_crt_density;
+    case OPT_PICKER_CRT_OPACITY:     return (int)s_crt_opacity;
+    case OPT_PICKER_CRT_MASK:        return (int)s_crt_mask;
+    case OPT_PICKER_CRT_BLOOM:       return (int)s_crt_bloom;
+    case OPT_PICKER_CRT_VIGNETTE:    return (int)s_crt_vignette;
+    case OPT_PICKER_BLOOM_PRESET:    return (int)s_bloom_preset;
+    case OPT_PICKER_BLOOM_INTENSITY: return (int)s_bloom_intensity;
+    case OPT_PICKER_BLOOM_THRESHOLD: return (int)s_bloom_threshold;
+    case OPT_PICKER_BLOOM_RADIUS:    return (int)s_bloom_radius;
+    case OPT_PICKER_BLOOM_BLEND:     return (int)s_bloom_blend;
+    case OPT_PICKER_BLOOM_TINT:      return (int)s_bloom_tint;
+    default:                         return 0;
+    }
+}
+
+static void ApplyOptionPickerChoice(SoeOptionPickerKind kind, int idx)
+{
+    int count = GetOptionPickerItemCount(kind);
+    if (count <= 0) return;
+    if (idx < 0) idx = 0;
+    if (idx >= count) idx = count - 1;
+
+    switch (kind) {
+    case OPT_PICKER_WIDESCREEN:
+        SoeApplyWidescreenMode((SoeWidescreenMode)idx);
+        break;
+    case OPT_PICKER_ASPECT_RATIO:
+        g_config.display_aspect = idx;
+        g_config_dirty = true;
+        snesrecomp_desktop_request_clock_reset();
+        break;
+    case OPT_PICKER_WINDOW_SCALE:
+        if (idx == 4) {
+            snesrecomp_set_fullscreen(1);
+        } else {
+            if (g_config.fullscreen) snesrecomp_set_fullscreen(0);
+            snesrecomp_set_window_scale(idx + 1);
+        }
+        break;
+    case OPT_PICKER_VSYNC:
+        snesrecomp_set_vsync(idx);
+        break;
+    case OPT_PICKER_SOUNDTRACK_PACK:
+        SoeCustomMusicSetPackIndex(idx);
+        SoeCustomMusicSyncFrame();
+        break;
+    case OPT_PICKER_AUDIO_FREQ:
+        g_config.audio_freq = kAudioFreqValues[idx];
+        snesrecomp_apply_audio_settings(true);
+        break;
+    case OPT_PICKER_AUDIO_SAMPLES:
+        g_config.audio_samples = kAudioSampleValues[idx];
+        snesrecomp_apply_audio_settings(true);
+        break;
+    case OPT_PICKER_CRT_PRESET:
+        s_crt_preset = (SoeCrtPreset)idx;
+        SoeApplyCrtPreset(s_crt_preset);
+        SoeSaveCrtConfig();
+        break;
+    case OPT_PICKER_CRT_DENSITY:
+        s_crt_preset = CRT_PRESET_CUSTOM;
+        s_crt_density = (SoeCrtDensity)idx;
+        SoeSaveCrtConfig();
+        break;
+    case OPT_PICKER_CRT_OPACITY:
+        s_crt_preset = CRT_PRESET_CUSTOM;
+        s_crt_opacity = (SoeCrtOpacity)idx;
+        SoeSaveCrtConfig();
+        break;
+    case OPT_PICKER_CRT_MASK:
+        s_crt_preset = CRT_PRESET_CUSTOM;
+        s_crt_mask = (SoeCrtMask)idx;
+        SoeSaveCrtConfig();
+        break;
+    case OPT_PICKER_CRT_BLOOM:
+        s_crt_preset = CRT_PRESET_CUSTOM;
+        s_crt_bloom = (SoeCrtBloom)idx;
+        SoeSaveCrtConfig();
+        break;
+    case OPT_PICKER_CRT_VIGNETTE:
+        s_crt_preset = CRT_PRESET_CUSTOM;
+        s_crt_vignette = (SoeCrtVignette)idx;
+        SoeSaveCrtConfig();
+        break;
+    case OPT_PICKER_BLOOM_PRESET:
+        s_bloom_preset = (SoeBloomPreset)idx;
+        SoeApplyBloomPreset(s_bloom_preset);
+        SoeSaveBloomConfig();
+        break;
+    case OPT_PICKER_BLOOM_INTENSITY:
+        s_bloom_preset = BLOOM_PRESET_CUSTOM;
+        s_bloom_intensity = (SoeBloomIntensity)idx;
+        SoeSaveBloomConfig();
+        break;
+    case OPT_PICKER_BLOOM_THRESHOLD:
+        s_bloom_preset = BLOOM_PRESET_CUSTOM;
+        s_bloom_threshold = (SoeBloomThreshold)idx;
+        SoeSaveBloomConfig();
+        break;
+    case OPT_PICKER_BLOOM_RADIUS:
+        s_bloom_preset = BLOOM_PRESET_CUSTOM;
+        s_bloom_radius = (SoeBloomRadius)idx;
+        SoeSaveBloomConfig();
+        break;
+    case OPT_PICKER_BLOOM_BLEND:
+        s_bloom_preset = BLOOM_PRESET_CUSTOM;
+        s_bloom_blend = (SoeBloomBlend)idx;
+        SoeSaveBloomConfig();
+        break;
+    case OPT_PICKER_BLOOM_TINT:
+        s_bloom_preset = BLOOM_PRESET_CUSTOM;
+        s_bloom_tint = (SoeBloomTint)idx;
+        SoeSaveBloomConfig();
+        break;
+    default:
+        break;
+    }
+}
+
+static void ClampOptionPickerScroll(int count, int vis_rows)
+{
+    if (count <= vis_rows) {
+        s_opt_picker_scroll = 0;
+        return;
+    }
+    if (s_opt_picker_cursor < s_opt_picker_scroll) {
+        s_opt_picker_scroll = s_opt_picker_cursor;
+    } else if (s_opt_picker_cursor >= s_opt_picker_scroll + vis_rows) {
+        s_opt_picker_scroll = s_opt_picker_cursor - vis_rows + 1;
+    }
+    int max_scroll = count - vis_rows;
+    if (s_opt_picker_scroll < 0) s_opt_picker_scroll = 0;
+    if (s_opt_picker_scroll > max_scroll) s_opt_picker_scroll = max_scroll;
+}
+
+static void GetOptionPickerLayout(SoeOptionPickerKind kind, int frame_w, int frame_h,
+                                  int *out_x, int *out_y, int *out_w, int *out_h,
+                                  int *out_top_div_y, int *out_start_y, int *out_row_h,
+                                  int *out_vis_rows, int *out_bot_div_y, int *out_foot_y)
+{
+    int count = GetOptionPickerItemCount(kind);
+    if (count < 1) count = 1;
+    int vis_rows = (count > 12) ? 12 : count;
+    int row_h = (vis_rows <= 6) ? 13 : ((vis_rows <= 10) ? 12 : 11);
+
+    bool prev_ff = s_draw_full_font;
+    s_draw_full_font = false;
+
+    int max_w = MeasureSmallText(GetOptionPickerTitle(kind)) + 32;
+    int foot_w = MeasureSmallText("A: Select  |  B: Cancel") + 28;
+    if (foot_w > max_w) max_w = foot_w;
+    char item_buf[96];
+    for (int i = 0; i < count; i++) {
+        GetOptionPickerItemLabel(kind, i, item_buf, sizeof(item_buf));
+        int tw = MeasureSmallText(item_buf) + 44;
+        if (tw > max_w) max_w = tw;
+    }
+    s_draw_full_font = prev_ff;
+
+    if (max_w < 168) max_w = 168;
+    int w = ((max_w + 7) / 8) * 8;
+    int max_frame_w = ((frame_w - 16) / 8) * 8;
+    if (max_frame_w < 128) max_frame_w = 128;
+    if (w > max_frame_w) w = max_frame_w;
+
+    int raw_h = 46 + vis_rows * row_h;
+    int h = ((raw_h + 7) / 8) * 8;
+    int max_frame_h = ((frame_h - 16) / 8) * 8;
+    if (h > max_frame_h) h = max_frame_h;
+
+    int x = (frame_w - w) / 2;
+    int y = (frame_h - h) / 2;
+    if (x < 4) x = 4;
+    if (y < 4) y = 4;
+
+    if (out_x) *out_x = x;
+    if (out_y) *out_y = y;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+    if (out_top_div_y) *out_top_div_y = y + 18;
+    if (out_start_y)   *out_start_y   = y + 23;
+    if (out_row_h)     *out_row_h     = row_h;
+    if (out_vis_rows)  *out_vis_rows  = vis_rows;
+    if (out_bot_div_y) *out_bot_div_y = y + 23 + vis_rows * row_h + 2;
+    if (out_foot_y)    *out_foot_y    = y + 23 + vis_rows * row_h + 7;
+}
+
+static void OpenOptionPicker(SoeOptionPickerKind kind)
+{
+    int count = GetOptionPickerItemCount(kind);
+    if (count <= 0) return;
+    s_opt_picker_kind = kind;
+    s_opt_picker_cursor = GetOptionPickerActiveIndex(kind);
+    if (s_opt_picker_cursor < 0 || s_opt_picker_cursor >= count) {
+        s_opt_picker_cursor = 0;
+    }
+    s_opt_picker_scroll = 0;
+    ClampOptionPickerScroll(count, (count > 12) ? 12 : count);
+}
+
+static bool IsOptionPickerTabRow(SoeMenuTab tab, int row)
+{
+    if (tab == TAB_GAME_OPTIONS && row == GAME_OPT_DIALOG_THEME) return true;
+    if (tab == TAB_VIDEO_OPTIONS) {
+        return row == VIDEO_OPT_WIDESCREEN || row == VIDEO_OPT_ASPECT_RATIO ||
+               row == VIDEO_OPT_WINDOW_SCALE || row == VIDEO_OPT_VSYNC ||
+               row == VIDEO_OPT_CRT_SCANLINES;
+    }
+    if (tab == TAB_AUDIO_OPTIONS) {
+        if (row == AUDIO_OPT_SOUNDTRACK_PACK) return SoeCustomMusicGetPackCount() >= 3;
+        return row == AUDIO_OPT_FREQ || row == AUDIO_OPT_SAMPLES;
+    }
+    if (tab == TAB_CRT_OPTIONS) {
+        return row == CRT_OPT_PRESET || row == CRT_OPT_DENSITY || row == CRT_OPT_OPACITY ||
+               row == CRT_OPT_MASK || row == CRT_OPT_BLOOM || row == CRT_OPT_VIGNETTE;
+    }
+    if (tab == TAB_BLOOM_OPTIONS) {
+        return row == BLOOM_OPT_PRESET || row == BLOOM_OPT_INTENSITY ||
+               row == BLOOM_OPT_THRESHOLD || row == BLOOM_OPT_RADIUS ||
+               row == BLOOM_OPT_BLEND || row == BLOOM_OPT_TINT;
+    }
+    return false;
 }
 
 /* Position the Jukebox window to the left of the Debug Tools window with matching frame height. */
@@ -9866,10 +10406,15 @@ static void BlitStateFallbackThumbClipped(uint32_t *pixels, int stride,
     if (x0 >= x1 || y0 >= y1) return;
     size_t row_bytes = (size_t)(x1 - x0) * sizeof(uint32_t);
     int src_x_off = x0 - dst_x;
+    bool mirror_hd = (s_hd_ui_main_dst && pixels == s_hd_ui_main_dst);
     for (int y = y0; y < y1; y++) {
-        memcpy(pixels + y * stride + x0,
-               src + (y - dst_y) * dst_w + src_x_off,
-               row_bytes);
+        const uint32_t *src_row = src + (y - dst_y) * dst_w + src_x_off;
+        memcpy(pixels + y * stride + x0, src_row, row_bytes);
+        if (mirror_hd) {
+            for (int x = x0; x < x1; x++) {
+                SoeHdUiMirrorPixelOpaque(x, y, src_row[x - x0]);
+            }
+        }
     }
 }
 
@@ -10035,6 +10580,8 @@ int SoeLoadStateSlot(int slot)
 
     snesrecomp_desktop_request_clock_reset();
     s_reset_confirm = RESET_CONFIRM_NONE;
+    s_theme_picker_open = false;
+    s_opt_picker_kind = OPT_PICKER_NONE;
     s_menu_open = false;
     s_anim_x = -GetMenuWidth();
     s_menu_paused = false;
@@ -10387,15 +10934,7 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             SoeSaveVideoConfig();
             break;
         case GAME_OPT_DIALOG_THEME:
-            s_dialog_theme = (SoeDialogTheme)(((int)s_dialog_theme + direction + DIALOG_THEME_COUNT) % DIALOG_THEME_COUNT);
-            s_solid_dialog_bg = (s_dialog_theme != DIALOG_THEME_ORIGINAL);
-            if (s_dialog_theme == DIALOG_THEME_ORIGINAL &&
-                (uint16_t)(g_ram[0x0B15] | (g_ram[0x0B16] << 8)) == 0x1994u) {
-                /* Default back to classic checkerboard when switching to Original via quick menu */
-                g_ram[0x0B15] = 0x44;
-                g_ram[0x0B16] = 0x19;
-            }
-            SoeSaveDialogConfig();
+            OpenThemePicker();
             break;
 #ifdef __ANDROID__
         case GAME_OPT_TOUCH_OVERLAY:
@@ -10458,7 +10997,7 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
     case TAB_VIDEO_OPTIONS:
         switch (option_index) {
         case VIDEO_OPT_WIDESCREEN:
-            SoeApplyWidescreenMode((SoeWidescreenMode)(((int)s_ws_mode + direction + SOE_WS_COUNT) % SOE_WS_COUNT));
+            OpenOptionPicker(OPT_PICKER_WIDESCREEN);
             break;
         case VIDEO_OPT_HUD_POSITION:
             s_hud_mode = (s_hud_mode == SOE_HUD_MOVE_LEFT) ? SOE_HUD_ORIGINAL : SOE_HUD_MOVE_LEFT;
@@ -10469,50 +11008,19 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             SoeSaveVideoConfig();
             break;
         case VIDEO_OPT_ASPECT_RATIO:
-            g_config.display_aspect = (g_config.display_aspect + direction + 3) % 3;
-            g_config_dirty = true;
-            snesrecomp_desktop_request_clock_reset();
+            OpenOptionPicker(OPT_PICKER_ASPECT_RATIO);
             break;
         case VIDEO_OPT_WINDOW_SCALE:
-            if (direction > 0) {
-                if (g_config.fullscreen) {
-                    snesrecomp_set_fullscreen(0);
-                    snesrecomp_set_window_scale(1);
-                } else {
-                    int cur = snesrecomp_get_window_scale();
-                    if (cur >= 4) {
-                        snesrecomp_set_fullscreen(1);
-                    } else {
-                        ChangeWindowScale(1);
-                    }
-                }
-            } else {
-                if (g_config.fullscreen) {
-                    snesrecomp_set_fullscreen(0);
-                    snesrecomp_set_window_scale(4);
-                } else {
-                    int cur = snesrecomp_get_window_scale();
-                    if (cur <= 1) {
-                        snesrecomp_set_fullscreen(1);
-                    } else {
-                        ChangeWindowScale(-1);
-                    }
-                }
-            }
+            OpenOptionPicker(OPT_PICKER_WINDOW_SCALE);
             break;
-        case VIDEO_OPT_VSYNC: {
-            int cur = snesrecomp_get_vsync();
-            int next = (cur + (direction >= 0 ? 1 : 2)) % 3;
-            snesrecomp_set_vsync(next);
+        case VIDEO_OPT_VSYNC:
+            OpenOptionPicker(OPT_PICKER_VSYNC);
             break;
-        }
         case VIDEO_OPT_TRIPLE_BUFFER:
             snesrecomp_set_triple_buffering(!snesrecomp_get_triple_buffering());
             break;
         case VIDEO_OPT_CRT_SCANLINES:
-            s_crt_preset = (SoeCrtPreset)((s_crt_preset + direction + CRT_PRESET_COUNT) % CRT_PRESET_COUNT);
-            SoeApplyCrtPreset(s_crt_preset);
-            SoeSaveCrtConfig();
+            OpenOptionPicker(OPT_PICKER_CRT_PRESET);
             break;
         case VIDEO_OPT_SPRITE_LIMITS:
             g_config.no_sprite_limits = !g_config.no_sprite_limits;
@@ -10563,8 +11071,12 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             break;
         }
         case AUDIO_OPT_SOUNDTRACK_PACK:
-            SoeCustomMusicCyclePack(direction);
-            SoeCustomMusicSyncFrame();
+            if (SoeCustomMusicGetPackCount() >= 3) {
+                OpenOptionPicker(OPT_PICKER_SOUNDTRACK_PACK);
+            } else {
+                SoeCustomMusicCyclePack(direction);
+                SoeCustomMusicSyncFrame();
+            }
             break;
         case AUDIO_OPT_CUSTOM_VOL: {
             int cvol = SoeCustomMusicGetVolumePercent() + (direction >= 0 ? 5 : -5);
@@ -10586,28 +11098,12 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             SoeSetMenuToast(msg);
             break;
         }
-        case AUDIO_OPT_FREQ: {
-            static const uint16_t kRates[] = { 22050, 32040, 44100, 48000 };
-            int idx = 3;
-            for (int r = 0; r < 4; r++) {
-                if (g_config.audio_freq == kRates[r]) { idx = r; break; }
-            }
-            idx = (idx + (direction >= 0 ? 1 : 3)) % 4;
-            g_config.audio_freq = kRates[idx];
-            snesrecomp_apply_audio_settings(true);
+        case AUDIO_OPT_FREQ:
+            OpenOptionPicker(OPT_PICKER_AUDIO_FREQ);
             break;
-        }
-        case AUDIO_OPT_SAMPLES: {
-            static const uint16_t kSamples[] = { 256, 512, 1024, 2048 };
-            int idx = 1;
-            for (int s = 0; s < 4; s++) {
-                if (g_config.audio_samples == kSamples[s]) { idx = s; break; }
-            }
-            idx = (idx + (direction >= 0 ? 1 : 3)) % 4;
-            g_config.audio_samples = kSamples[idx];
-            snesrecomp_apply_audio_settings(true);
+        case AUDIO_OPT_SAMPLES:
+            OpenOptionPicker(OPT_PICKER_AUDIO_SAMPLES);
             break;
-        }
         case AUDIO_OPT_RESET:
             s_reset_confirm = RESET_CONFIRM_VIDEO;
             s_reset_confirm_choice = 1;
@@ -10618,9 +11114,7 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
     case TAB_CRT_OPTIONS:
         switch (option_index) {
         case CRT_OPT_PRESET:
-            s_crt_preset = (SoeCrtPreset)((s_crt_preset + direction + CRT_PRESET_COUNT) % CRT_PRESET_COUNT);
-            SoeApplyCrtPreset(s_crt_preset);
-            SoeSaveCrtConfig();
+            OpenOptionPicker(OPT_PICKER_CRT_PRESET);
             break;
         case CRT_OPT_JUST_SCANLINES:
             s_crt_mask = CRT_MASK_OFF;
@@ -10634,14 +11128,10 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             SoeSaveCrtConfig();
             break;
         case CRT_OPT_DENSITY:
-            s_crt_preset = CRT_PRESET_CUSTOM;
-            s_crt_density = (SoeCrtDensity)((s_crt_density + direction + CRT_DENSITY_COUNT) % CRT_DENSITY_COUNT);
-            SoeSaveCrtConfig();
+            OpenOptionPicker(OPT_PICKER_CRT_DENSITY);
             break;
         case CRT_OPT_OPACITY:
-            s_crt_preset = CRT_PRESET_CUSTOM;
-            s_crt_opacity = (SoeCrtOpacity)((s_crt_opacity + direction + CRT_OPACITY_COUNT) % CRT_OPACITY_COUNT);
-            SoeSaveCrtConfig();
+            OpenOptionPicker(OPT_PICKER_CRT_OPACITY);
             break;
         case CRT_OPT_THICKNESS:
             s_crt_preset = CRT_PRESET_CUSTOM;
@@ -10649,19 +11139,13 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
             SoeSaveCrtConfig();
             break;
         case CRT_OPT_MASK:
-            s_crt_preset = CRT_PRESET_CUSTOM;
-            s_crt_mask = (SoeCrtMask)((s_crt_mask + direction + CRT_MASK_COUNT) % CRT_MASK_COUNT);
-            SoeSaveCrtConfig();
+            OpenOptionPicker(OPT_PICKER_CRT_MASK);
             break;
         case CRT_OPT_BLOOM:
-            s_crt_preset = CRT_PRESET_CUSTOM;
-            s_crt_bloom = (SoeCrtBloom)((s_crt_bloom + direction + CRT_BLOOM_COUNT) % CRT_BLOOM_COUNT);
-            SoeSaveCrtConfig();
+            OpenOptionPicker(OPT_PICKER_CRT_BLOOM);
             break;
         case CRT_OPT_VIGNETTE:
-            s_crt_preset = CRT_PRESET_CUSTOM;
-            s_crt_vignette = (SoeCrtVignette)((s_crt_vignette + direction + CRT_VIGNETTE_COUNT) % CRT_VIGNETTE_COUNT);
-            SoeSaveCrtConfig();
+            OpenOptionPicker(OPT_PICKER_CRT_VIGNETTE);
             break;
         case CRT_OPT_RESET:
             s_reset_confirm = RESET_CONFIRM_CRT;
@@ -10673,34 +11157,22 @@ static void AdjustTabOption(SoeMenuTab tab, int option_index, int direction)
     case TAB_BLOOM_OPTIONS:
         switch (option_index) {
         case BLOOM_OPT_PRESET:
-            s_bloom_preset = (SoeBloomPreset)((s_bloom_preset + direction + BLOOM_PRESET_COUNT) % BLOOM_PRESET_COUNT);
-            SoeApplyBloomPreset(s_bloom_preset);
-            SoeSaveBloomConfig();
+            OpenOptionPicker(OPT_PICKER_BLOOM_PRESET);
             break;
         case BLOOM_OPT_INTENSITY:
-            s_bloom_preset = BLOOM_PRESET_CUSTOM;
-            s_bloom_intensity = (SoeBloomIntensity)((s_bloom_intensity + direction + BLOOM_INTENSITY_COUNT) % BLOOM_INTENSITY_COUNT);
-            SoeSaveBloomConfig();
+            OpenOptionPicker(OPT_PICKER_BLOOM_INTENSITY);
             break;
         case BLOOM_OPT_THRESHOLD:
-            s_bloom_preset = BLOOM_PRESET_CUSTOM;
-            s_bloom_threshold = (SoeBloomThreshold)((s_bloom_threshold + direction + BLOOM_THRESH_COUNT) % BLOOM_THRESH_COUNT);
-            SoeSaveBloomConfig();
+            OpenOptionPicker(OPT_PICKER_BLOOM_THRESHOLD);
             break;
         case BLOOM_OPT_RADIUS:
-            s_bloom_preset = BLOOM_PRESET_CUSTOM;
-            s_bloom_radius = (SoeBloomRadius)((s_bloom_radius + direction + BLOOM_RADIUS_COUNT) % BLOOM_RADIUS_COUNT);
-            SoeSaveBloomConfig();
+            OpenOptionPicker(OPT_PICKER_BLOOM_RADIUS);
             break;
         case BLOOM_OPT_BLEND:
-            s_bloom_preset = BLOOM_PRESET_CUSTOM;
-            s_bloom_blend = (SoeBloomBlend)((s_bloom_blend + direction + BLOOM_BLEND_COUNT) % BLOOM_BLEND_COUNT);
-            SoeSaveBloomConfig();
+            OpenOptionPicker(OPT_PICKER_BLOOM_BLEND);
             break;
         case BLOOM_OPT_TINT:
-            s_bloom_preset = BLOOM_PRESET_CUSTOM;
-            s_bloom_tint = (SoeBloomTint)((s_bloom_tint + direction + BLOOM_TINT_COUNT) % BLOOM_TINT_COUNT);
-            SoeSaveBloomConfig();
+            OpenOptionPicker(OPT_PICKER_BLOOM_TINT);
             break;
         case BLOOM_OPT_RESET:
             s_reset_confirm = RESET_CONFIRM_BLOOM;
@@ -11117,6 +11589,18 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 s_key_wait_release = true;
                 return false;
             }
+            if (s_opt_picker_kind != OPT_PICKER_NONE) {
+                s_opt_picker_kind = OPT_PICKER_NONE;
+                s_key_wait_release = true;
+                SoePlayUiSfx(2);
+                return false;
+            }
+            if (s_theme_picker_open) {
+                s_theme_picker_open = false;
+                s_key_wait_release = true;
+                SoePlayUiSfx(2);
+                return false;
+            }
             if (s_reset_confirm != RESET_CONFIRM_NONE) {
                 s_reset_confirm = RESET_CONFIRM_NONE;
                 s_key_wait_release = true;
@@ -11182,6 +11666,8 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 if (s_debug_overlay) {
                     s_menu_open = false;
                     s_reset_confirm = RESET_CONFIRM_NONE;
+                    s_theme_picker_open = false;
+                    s_opt_picker_kind = OPT_PICKER_NONE;
                     s_map_picker_open = false;
                     SyncDogFormFromRam();
                 } else {
@@ -11248,7 +11734,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                 case SDLK_x:
                     if (s_debug_overlay && s_jukebox_open) {
                         s_pending_act_event = true;
-                    } else if (s_menu_open && s_reset_confirm == RESET_CONFIRM_NONE &&
+                    } else if (s_menu_open && !s_theme_picker_open && s_opt_picker_kind == OPT_PICKER_NONE && s_reset_confirm == RESET_CONFIRM_NONE &&
                                s_active_tab == TAB_GAME_OPTIONS &&
                                s_tab_selected_row[TAB_GAME_OPTIONS] >= GAME_OPT_LOAD_STATE_1 &&
                                s_tab_selected_row[TAB_GAME_OPTIONS] <= GAME_OPT_LOAD_STATE_3) {
@@ -11256,7 +11742,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     }
                     break;
                 case SDLK_c:
-                    if (s_menu_open && s_active_tab == TAB_INPUT_OPTIONS &&
+                    if (s_menu_open && !s_theme_picker_open && s_opt_picker_kind == OPT_PICKER_NONE && s_active_tab == TAB_INPUT_OPTIONS &&
                         s_reset_confirm == RESET_CONFIRM_NONE &&
                         IsInputHotkeyRow(s_tab_selected_row[TAB_INPUT_OPTIONS])) {
                         s_pending_bind_event = true;
@@ -11556,6 +12042,70 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
             /* 4. Check Slide Drawer clicks (Tabbed format) */
             if (s_menu_open) {
                 int drawer_w = (int)GetMenuWidth();
+                if (s_opt_picker_kind != OPT_PICKER_NONE) {
+                    int count = GetOptionPickerItemCount(s_opt_picker_kind);
+                    int dlg_x, dlg_y, dlg_w, dlg_h, start_y, row_h, vis_rows, bot_div_y;
+                    GetOptionPickerLayout(s_opt_picker_kind, frame_w, frame_h,
+                                          &dlg_x, &dlg_y, &dlg_w, &dlg_h,
+                                          NULL, &start_y, &row_h, &vis_rows, &bot_div_y, NULL);
+                    if (fx >= dlg_x && fx < dlg_x + dlg_w && fy >= dlg_y && fy < dlg_y + dlg_h) {
+                        if (fy >= start_y - 1 && fy < start_y + vis_rows * row_h) {
+                            int r = (fy - (start_y - 1)) / row_h;
+                            int idx = s_opt_picker_scroll + r;
+                            if (r >= 0 && r < vis_rows && idx >= 0 && idx < count) {
+                                s_opt_picker_cursor = idx;
+                                ApplyOptionPickerChoice(s_opt_picker_kind, idx);
+                                s_opt_picker_kind = OPT_PICKER_NONE;
+                                SoePlayUiSfx(1);
+                            }
+                        } else if (fy >= bot_div_y && fy < dlg_y + dlg_h - 6) {
+                            if (fx >= dlg_x + dlg_w / 2) {
+                                s_opt_picker_kind = OPT_PICKER_NONE;
+                                SoePlayUiSfx(2);
+                            } else {
+                                ApplyOptionPickerChoice(s_opt_picker_kind, s_opt_picker_cursor);
+                                s_opt_picker_kind = OPT_PICKER_NONE;
+                                SoePlayUiSfx(1);
+                            }
+                        }
+                    } else {
+                        s_opt_picker_kind = OPT_PICKER_NONE;
+                        SoePlayUiSfx(2);
+                    }
+                    return false;
+                }
+                if (s_theme_picker_open) {
+                    int dlg_x, dlg_y, dlg_w, dlg_h, top_div_y, start_y, row_h, bot_div_y;
+                    GetThemePickerLayout(frame_w, frame_h, &dlg_x, &dlg_y, &dlg_w, &dlg_h,
+                                         &top_div_y, &start_y, &row_h, &bot_div_y, NULL);
+                    if (fx >= dlg_x && fx < dlg_x + dlg_w && fy >= dlg_y && fy < dlg_y + dlg_h) {
+                        if (fy >= dlg_y + 6 && fy < top_div_y) {
+                            StepDialogFrame((fx < dlg_x + dlg_w / 2) ? -1 : 1);
+                            SoePlayUiSfx(0);
+                        } else if (fy >= start_y - 1 && fy < start_y + DIALOG_THEME_COUNT * row_h) {
+                            int r = (fy - (start_y - 1)) / row_h;
+                            if (r >= 0 && r < DIALOG_THEME_COUNT) {
+                                s_theme_picker_cursor = r;
+                                ApplySelectedDialogTheme((SoeDialogTheme)r);
+                                s_theme_picker_open = false;
+                                SoePlayUiSfx(1);
+                            }
+                        } else if (fy >= bot_div_y && fy < dlg_y + dlg_h - 6) {
+                            if (fx >= dlg_x + dlg_w / 2) {
+                                s_theme_picker_open = false;
+                                SoePlayUiSfx(2);
+                            } else {
+                                ApplySelectedDialogTheme((SoeDialogTheme)s_theme_picker_cursor);
+                                s_theme_picker_open = false;
+                                SoePlayUiSfx(1);
+                            }
+                        }
+                    } else {
+                        s_theme_picker_open = false;
+                        SoePlayUiSfx(2);
+                    }
+                    return false;
+                }
                 if (s_reset_confirm != RESET_CONFIRM_NONE) {
                     int dlg_x, dlg_y, dlg_w, dlg_h, yes_x, no_x, btn_y, btn_w, btn_h;
                     GetConfirmDialogLayout(s_reset_confirm, (int)s_anim_x, drawer_w,
@@ -11699,6 +12249,22 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
     } else if (event->type == SDL_EVENT_MOUSE_WHEEL && s_menu_open &&
                s_reset_confirm == RESET_CONFIRM_NONE && s_hotkey_capture == HOTKEY_CAPTURE_NONE) {
         int delta = (event->wheel.y > 0) ? -1 : ((event->wheel.y < 0) ? 1 : 0);
+        if (s_opt_picker_kind != OPT_PICKER_NONE) {
+            int count = GetOptionPickerItemCount(s_opt_picker_kind);
+            if (delta != 0 && count > 0) {
+                s_opt_picker_cursor = (s_opt_picker_cursor + delta + count) % count;
+                ClampOptionPickerScroll(count, (count > 12) ? 12 : count);
+                SoePlayUiSfx(0);
+            }
+            return false;
+        }
+        if (s_theme_picker_open) {
+            if (delta != 0) {
+                s_theme_picker_cursor = (s_theme_picker_cursor + delta + DIALOG_THEME_COUNT) % DIALOG_THEME_COUNT;
+                SoePlayUiSfx(0);
+            }
+            return false;
+        }
         if (delta != 0 && (s_active_tab == TAB_GAME_OPTIONS || s_active_tab == TAB_VIDEO_OPTIONS)) {
             int drawer_w = (int)GetMenuWidth();
             SoeScrollbarMetrics sb;
@@ -11728,7 +12294,7 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
             WindowToFrameCoords((float)event->motion.x, (float)event->motion.y, &fx, &fy);
             int drawer_w = (int)GetMenuWidth();
             if (s_sb_dragging) {
-                if (s_active_tab != s_sb_drag_tab || s_reset_confirm != RESET_CONFIRM_NONE) {
+                if (s_active_tab != s_sb_drag_tab || s_theme_picker_open || s_opt_picker_kind != OPT_PICKER_NONE || s_reset_confirm != RESET_CONFIRM_NONE) {
                     s_sb_dragging = false;
                 } else {
                     SoeScrollbarMetrics sb;
@@ -11741,6 +12307,41 @@ static bool SDLCALL SlideMenuEventFilter(void *userdata, SDL_Event *event)
                     }
                     return false;
                 }
+            }
+            if (s_opt_picker_kind != OPT_PICKER_NONE) {
+                int count = GetOptionPickerItemCount(s_opt_picker_kind);
+                int frame_w = snesrecomp_desktop_frame_width();
+                int frame_h = snesrecomp_desktop_frame_height();
+                int dlg_x, dlg_y, dlg_w, dlg_h, start_y, row_h, vis_rows;
+                GetOptionPickerLayout(s_opt_picker_kind, frame_w, frame_h,
+                                      &dlg_x, &dlg_y, &dlg_w, &dlg_h,
+                                      NULL, &start_y, &row_h, &vis_rows, NULL, NULL);
+                if (fx >= dlg_x + 8 && fx < dlg_x + dlg_w - 8 &&
+                    fy >= start_y - 1 && fy < start_y + vis_rows * row_h) {
+                    int r = (fy - (start_y - 1)) / row_h;
+                    int idx = s_opt_picker_scroll + r;
+                    if (r >= 0 && r < vis_rows && idx >= 0 && idx < count && idx != s_opt_picker_cursor) {
+                        s_opt_picker_cursor = idx;
+                        SoePlayUiSfx(0);
+                    }
+                }
+                return true;
+            }
+            if (s_theme_picker_open) {
+                int frame_w = snesrecomp_desktop_frame_width();
+                int frame_h = snesrecomp_desktop_frame_height();
+                int dlg_x, dlg_y, dlg_w, dlg_h, start_y, row_h;
+                GetThemePickerLayout(frame_w, frame_h, &dlg_x, &dlg_y, &dlg_w, &dlg_h,
+                                     NULL, &start_y, &row_h, NULL, NULL);
+                if (fx >= dlg_x + 8 && fx < dlg_x + dlg_w - 8 &&
+                    fy >= start_y - 1 && fy < start_y + DIALOG_THEME_COUNT * row_h) {
+                    int r = (fy - (start_y - 1)) / row_h;
+                    if (r >= 0 && r < DIALOG_THEME_COUNT && r != s_theme_picker_cursor) {
+                        s_theme_picker_cursor = r;
+                        SoePlayUiSfx(0);
+                    }
+                }
+                return true;
             }
             if (s_reset_confirm == RESET_CONFIRM_NONE && fx <= drawer_w) {
                 /* Do not hover-select rows while pointer is over the scrollbar */
@@ -11908,6 +12509,8 @@ static void PollMenuKeyboardDirect(void)
         if (s_debug_overlay) {
             s_menu_open = false;
             s_reset_confirm = RESET_CONFIRM_NONE;
+            s_theme_picker_open = false;
+            s_opt_picker_kind = OPT_PICKER_NONE;
         } else {
             s_jukebox_open = false;
             s_key_trade_open = false;
@@ -12032,6 +12635,8 @@ static void PollMenuKeyboardDirect(void)
             s_map_picker_open = false;
         } else {
             s_reset_confirm = RESET_CONFIRM_NONE;
+            s_theme_picker_open = false;
+            s_opt_picker_kind = OPT_PICKER_NONE;
         }
     }
     s_prev_toggle = menu_toggle_down;
@@ -12053,6 +12658,8 @@ static void PollMenuKeyboardDirect(void)
                 s_debug_overlay = true;
                 s_menu_open = false;
                 s_reset_confirm = RESET_CONFIRM_NONE;
+                s_theme_picker_open = false;
+                s_opt_picker_kind = OPT_PICKER_NONE;
                 s_map_picker_open = false;
                 SyncDogFormFromRam();
                 s_rt_hold_triggered = true;
@@ -12065,6 +12672,8 @@ static void PollMenuKeyboardDirect(void)
                 s_debug_overlay = true;
                 s_menu_open = false;
                 s_reset_confirm = RESET_CONFIRM_NONE;
+                s_theme_picker_open = false;
+                s_opt_picker_kind = OPT_PICKER_NONE;
                 s_map_picker_open = false;
                 SyncDogFormFromRam();
                 s_rt_hold_triggered = true;
@@ -12166,7 +12775,47 @@ static void PollMenuKeyboardDirect(void)
         int cur_row = s_tab_selected_row[s_active_tab];
         int count = GetTabOptionCount(s_active_tab);
 
-        if (s_reset_confirm != RESET_CONFIRM_NONE) {
+        if (s_opt_picker_kind != OPT_PICKER_NONE) {
+            int count = GetOptionPickerItemCount(s_opt_picker_kind);
+            int vis_rows = (count > 12) ? 12 : count;
+            if (cancel_down && !s_prev_pad_cancel) {
+                s_opt_picker_kind = OPT_PICKER_NONE;
+                SoePlayUiSfx(2);
+            } else if (up_down && !s_prev_up && count > 0) {
+                s_opt_picker_cursor = (s_opt_picker_cursor - 1 + count) % count;
+                ClampOptionPickerScroll(count, vis_rows);
+                SoePlayUiSfx(0);
+            } else if (dn_down && !s_prev_down && count > 0) {
+                s_opt_picker_cursor = (s_opt_picker_cursor + 1) % count;
+                ClampOptionPickerScroll(count, vis_rows);
+                SoePlayUiSfx(0);
+            } else if (act_down && !s_prev_act) {
+                ApplyOptionPickerChoice(s_opt_picker_kind, s_opt_picker_cursor);
+                s_opt_picker_kind = OPT_PICKER_NONE;
+                SoePlayUiSfx(1);
+            }
+        } else if (s_theme_picker_open) {
+            if (cancel_down && !s_prev_pad_cancel) {
+                s_theme_picker_open = false;
+                SoePlayUiSfx(2);
+            } else if (up_down && !s_prev_up) {
+                s_theme_picker_cursor = (s_theme_picker_cursor - 1 + DIALOG_THEME_COUNT) % DIALOG_THEME_COUNT;
+                SoePlayUiSfx(0);
+            } else if (dn_down && !s_prev_down) {
+                s_theme_picker_cursor = (s_theme_picker_cursor + 1) % DIALOG_THEME_COUNT;
+                SoePlayUiSfx(0);
+            } else if (lf_down && !s_prev_left) {
+                StepDialogFrame(-1);
+                SoePlayUiSfx(0);
+            } else if (rt_down && !s_prev_right) {
+                StepDialogFrame(1);
+                SoePlayUiSfx(0);
+            } else if (act_down && !s_prev_act) {
+                ApplySelectedDialogTheme((SoeDialogTheme)s_theme_picker_cursor);
+                s_theme_picker_open = false;
+                SoePlayUiSfx(1);
+            }
+        } else if (s_reset_confirm != RESET_CONFIRM_NONE) {
             if (cancel_down && !s_prev_pad_cancel) {
                 s_reset_confirm = RESET_CONFIRM_NONE;
                 SoePlayUiSfx(2);
@@ -12242,7 +12891,9 @@ static void PollMenuKeyboardDirect(void)
                 }
             } else
 #endif
-            if (!(s_active_tab == TAB_GAME_OPTIONS && cur_row >= GAME_OPT_SAVE_STATE_1 && cur_row <= GAME_OPT_LOAD_STATE_3)) {
+            if (!(s_active_tab == TAB_GAME_OPTIONS &&
+                  (cur_row >= GAME_OPT_SAVE_STATE_1 && cur_row <= GAME_OPT_LOAD_STATE_3)) &&
+                !IsOptionPickerTabRow(s_active_tab, cur_row)) {
                 SoePlayUiSfx(1);
                 AdjustTabOption(s_active_tab, cur_row, -1);
             }
@@ -12256,7 +12907,9 @@ static void PollMenuKeyboardDirect(void)
                 }
             } else
 #endif
-            if (!(s_active_tab == TAB_GAME_OPTIONS && cur_row >= GAME_OPT_SAVE_STATE_1 && cur_row <= GAME_OPT_LOAD_STATE_3)) {
+            if (!(s_active_tab == TAB_GAME_OPTIONS &&
+                  (cur_row >= GAME_OPT_SAVE_STATE_1 && cur_row <= GAME_OPT_LOAD_STATE_3)) &&
+                !IsOptionPickerTabRow(s_active_tab, cur_row)) {
                 SoePlayUiSfx(1);
                 AdjustTabOption(s_active_tab, cur_row, 1);
             }
@@ -15201,7 +15854,7 @@ static void DrawGameLoadStateCards(uint32_t *pixels, int stride, int frame_w, in
                 int vis_y0 = (in_y < clip_y0) ? clip_y0 : in_y;
                 int vis_x1 = (in_x + in_w > rx1) ? rx1 : (in_x + in_w);
                 int vis_y1 = (in_y + in_h > clip_y1) ? clip_y1 : (in_y + in_h);
-                if (s_reset_confirm == RESET_CONFIRM_NONE &&
+                if (s_reset_confirm == RESET_CONFIRM_NONE && !s_theme_picker_open && s_opt_picker_kind == OPT_PICKER_NONE &&
                     vis_x1 > vis_x0 && vis_y1 > vis_y0 && fit_w > 0 && fit_h > 0) {
                     s_state_native_ov[slot].active = true;
                     s_state_native_ov[slot].key = 0x100000000ULL +
@@ -15904,8 +16557,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 case VIDEO_OPT_HUD_POSITION:
                     snprintf(label_buf, sizeof(label_buf), "Status Bar HUD Position");
                     snprintf(val_buf, sizeof(val_buf), "%s",
-                             s_original_mode ? "Original 4:3 (Orig)" :
-                             (s_hud_mode == SOE_HUD_MOVE_LEFT ? "Move Left Margin" : "Original 4:3 Center"));
+                             s_original_mode ? "Original" :
+                             (s_hud_mode == SOE_HUD_MOVE_LEFT ? "Widescreen" : "Original"));
                     break;
                 case VIDEO_OPT_PILLARBOX:
                     snprintf(label_buf, sizeof(label_buf), "Per-Map Pillarbox Clamping");
@@ -16451,8 +17104,8 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         }
         else if (s_active_tab == TAB_HELP_README) {
             /* Tab 7: Help / ReadMe */
-            int box_y = s_menu_full_font ? 47 : (start_y + 1);
-            int box_h = s_menu_full_font ? 149 : 152;
+            int box_y = 47;
+            int box_h = s_menu_full_font ? 149 : 147;
             DrawThemedHighlightRect(pixels, stride, frame_h, content_x, box_y, content_w, box_h, &tc, false);
 
             char d_pad_lbl[32], d_key_lbl[32], dbg_combo[80];
@@ -16501,18 +17154,20 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                 snprintf(help_tabs, sizeof(help_tabs), SoeTr("Switch Tab: %s (or [ / ]), or click header"), pager_str);
                 snprintf(help_dbg, sizeof(help_dbg), SoeTr("Debug Menu: %s opens Warps, Forms, Stats"), dbg_combo);
                 DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 4,  help_title, 0xFFFFFFFF);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 14, "----------------------------------------", tc.muted_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 24, "Navigation: D-Pad / Arrows; A toggles; B / Esc closes", tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 35, help_tabs, tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 46, "Filters   : CRT scanlines, bloom glow & Glass UI", tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 57, help_dbg, tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 68, "Host Keys : Alt+Enter Fullscreen | Tab Turbo", tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 79, "States    : F11 Save Browser | F12 Rewind", tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 90, "Launcher  : --launcher or SkipLauncher=0 opens UI", tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 101,"Save Files: config.ini, keybinds.ini, *_config.json", tc.subtext_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 113,"License   : PolyForm Noncommercial 1.0.0 / MIT", tc.muted_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 125,"Thanks to Square USA, snesrecomp, snesrev & SDL", tc.muted_col);
-                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 137,"Evertopia : Named by EddieEddie90 - Thank you!", tc.muted_col);
+                DrawSemiTransparentRect(pixels, stride, frame_h,
+                                        content_x + 6, box_y + 14, content_w - 12, 1,
+                                        tc.div_r, tc.div_g, tc.div_b, 175);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 18, "Navigation: D-Pad / Arrows; A toggles; B / Esc closes", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 29, help_tabs, tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 40, "Filters   : CRT scanlines, bloom glow & Glass UI", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 51, help_dbg, tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 62, "Host Keys : Alt+Enter Fullscreen | Tab Turbo", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 73, "States    : F11 Save Browser | F12 Rewind", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 84, "Launcher  : --launcher or SkipLauncher=0 opens UI", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 95, "Save Files: config.ini, keybinds.ini, *_config.json", tc.subtext_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 109,"License   : PolyForm Noncommercial 1.0.0 / MIT", tc.muted_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 120,"Thanks to Square USA, snesrecomp, snesrev & SDL", tc.muted_col);
+                DrawSmallText(pixels, stride, frame_h, content_x + 6, box_y + 131,"Evertopia : Named by EddieEddie90 - Thank you!", tc.muted_col);
             }
         }
 
@@ -16660,6 +17315,13 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
         else if (s_warp_slide > wtgt) { s_warp_slide -= 0.125f; if (s_warp_slide < wtgt) s_warp_slide = wtgt; }
     }
     bool dbg_stack = s_debug_overlay || s_dbg_slide > 0.0f;
+    if (dbg_stack && s_dbg_slide > 0.001f) {
+        int dim_a = (int)(140.0f * s_dbg_slide + 0.5f);
+        if (dim_a > 140) dim_a = 140;
+        if (dim_a > 0) {
+            DrawSemiTransparentRect(pixels, stride, frame_h, 0, 0, frame_w, frame_h, 0, 0, 0, dim_a);
+        }
+    }
     if (dbg_stack || (PB_EDIT_ACTIVE && s_anim_x <= -menu_w + 1.0f)) {
         s_draw_light_bg_text = active_light_theme;
         int badge_x, badge_y, badge_w, badge_h, text_x, text_y;
@@ -17455,6 +18117,163 @@ int SoeDrawFrame(uint8_t *dst, size_t pitch, const uint8_t *field,
                           c_foot, tc.subtext_col);
             s_draw_light_bg_text = false;
         }
+    }
+
+    if (s_menu_open && s_theme_picker_open) {
+        if (s_theme_picker_cursor < 0 || s_theme_picker_cursor >= DIALOG_THEME_COUNT) {
+            s_theme_picker_cursor = (int)s_dialog_theme;
+        }
+        SoeDialogTheme preview_theme = (SoeDialogTheme)s_theme_picker_cursor;
+        SoeUiThemeColors ptc;
+        GetUiThemeColorsFor(preview_theme, &ptc);
+
+        bool prev_ff = s_draw_full_font;
+        s_draw_full_font = false;
+
+        int dlg_x, dlg_y, dlg_w, dlg_h;
+        int top_div_y, start_y, row_h, bot_div_y, foot_y;
+        GetThemePickerLayout(frame_w, frame_h,
+                             &dlg_x, &dlg_y, &dlg_w, &dlg_h,
+                             &top_div_y, &start_y, &row_h, &bot_div_y, &foot_y);
+
+        /* Dim everything underneath the theme selection dialog box */
+        DrawSemiTransparentRect(pixels, stride, frame_h, 0, 0, frame_w, frame_h, 0, 0, 0, 140);
+
+        /* Dialog box backdrop with highlighted theme + active ornate in-game border frame */
+        DrawThemedWindowPanelFor(preview_theme, pixels, stride, frame_w, frame_h,
+                                 dlg_x, dlg_y, dlg_w, dlg_h, 0, 3, true, true);
+        DrawRomDialogFrame(pixels, stride, frame_w, frame_h,
+                           dlg_x, dlg_y, dlg_w / 8, dlg_h / 8);
+
+        s_draw_light_bg_text = SoeIsLightTheme(preview_theme);
+
+        int frame_num = (int)((ReadLe16(&g_ram[0x0B17]) & 0x1Eu) / 2u) + 1;
+        if (frame_num < 1 || frame_num > 11) frame_num = 1;
+        char hdr[40];
+        snprintf(hdr, sizeof(hdr), "< Dialog Theme (%d/11) >", frame_num);
+        int hdr_w = MeasureSmallText(hdr);
+        DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - hdr_w) / 2, dlg_y + 9,
+                      hdr, 0xFFFFFFFFu);
+
+        DrawSemiTransparentRect(pixels, stride, frame_h,
+                                dlg_x + 9, top_div_y, dlg_w - 18, 1,
+                                ptc.div_r, ptc.div_g, ptc.div_b, 190);
+
+        for (int i = 0; i < DIALOG_THEME_COUNT; i++) {
+            int row_y = start_y + i * row_h;
+            bool is_sel = (i == s_theme_picker_cursor);
+            bool is_cur = (i == (int)s_dialog_theme);
+
+            if (is_sel) {
+                DrawThemedHighlightRect(pixels, stride, frame_h,
+                                        dlg_x + 9, row_y - 1, dlg_w - 18, row_h - 1, &ptc, true);
+                DrawSmallText(pixels, stride, frame_h, dlg_x + 13, row_y + 1, ">", 0xFFFFFFFFu);
+            }
+
+            uint32_t text_col = is_sel ? 0xFFFFFFFFu : ptc.subtext_col;
+            DrawSmallText(pixels, stride, frame_h, dlg_x + 22, row_y + 1,
+                          kDialogThemeNames[i], text_col);
+
+            if (is_cur) {
+                const char *cur_tag = "*";
+                int tag_w = MeasureSmallText(cur_tag);
+                DrawSmallText(pixels, stride, frame_h, dlg_x + dlg_w - 13 - tag_w, row_y + 1,
+                              cur_tag, is_sel ? 0xFFFFFFFFu : ptc.sel_text_col);
+            }
+        }
+
+        DrawSemiTransparentRect(pixels, stride, frame_h,
+                                dlg_x + 9, bot_div_y, dlg_w - 18, 1,
+                                ptc.div_r, ptc.div_g, ptc.div_b, 190);
+
+        const char *foot = "A:Set  L/R:Frame  B:Close";
+        int fw = MeasureSmallText(foot);
+        DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - fw) / 2, foot_y,
+                      foot, ptc.subtext_col);
+
+        s_draw_light_bg_text = false;
+        s_draw_full_font = prev_ff;
+    }
+
+    if (s_menu_open && s_opt_picker_kind != OPT_PICKER_NONE) {
+        int count = GetOptionPickerItemCount(s_opt_picker_kind);
+        int active_idx = GetOptionPickerActiveIndex(s_opt_picker_kind);
+        if (s_opt_picker_cursor < 0 || s_opt_picker_cursor >= count) {
+            s_opt_picker_cursor = (active_idx >= 0 && active_idx < count) ? active_idx : 0;
+        }
+        SoeDialogTheme active_theme = SoeGetActiveDialogTheme();
+        SoeUiThemeColors otc;
+        GetUiThemeColorsFor(active_theme, &otc);
+
+        bool prev_ff = s_draw_full_font;
+        s_draw_full_font = false;
+
+        int dlg_x, dlg_y, dlg_w, dlg_h;
+        int top_div_y, start_y, row_h, vis_rows, bot_div_y, foot_y;
+        GetOptionPickerLayout(s_opt_picker_kind, frame_w, frame_h,
+                              &dlg_x, &dlg_y, &dlg_w, &dlg_h,
+                              &top_div_y, &start_y, &row_h, &vis_rows, &bot_div_y, &foot_y);
+        ClampOptionPickerScroll(count, vis_rows);
+
+        /* Dim everything underneath the option picker dialog */
+        DrawSemiTransparentRect(pixels, stride, frame_h, 0, 0, frame_w, frame_h, 0, 0, 0, 140);
+
+        /* Active theme backdrop + active ornate in-game border frame */
+        DrawThemedWindowPanelFor(active_theme, pixels, stride, frame_w, frame_h,
+                                 dlg_x, dlg_y, dlg_w, dlg_h, 0, 3, true, true);
+        DrawRomDialogFrame(pixels, stride, frame_w, frame_h,
+                           dlg_x, dlg_y, dlg_w / 8, dlg_h / 8);
+
+        s_draw_light_bg_text = SoeIsLightTheme(active_theme);
+
+        const char *hdr = GetOptionPickerTitle(s_opt_picker_kind);
+        int hdr_w = MeasureSmallText(hdr);
+        DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - hdr_w) / 2, dlg_y + 9,
+                      hdr, 0xFFFFFFFFu);
+
+        DrawSemiTransparentRect(pixels, stride, frame_h,
+                                dlg_x + 9, top_div_y, dlg_w - 18, 1,
+                                otc.div_r, otc.div_g, otc.div_b, 190);
+
+        int text_y_off = (row_h >= 13) ? 2 : 1;
+        char item_buf[96];
+        for (int r = 0; r < vis_rows; r++) {
+            int idx = s_opt_picker_scroll + r;
+            if (idx < 0 || idx >= count) break;
+            int row_y = start_y + r * row_h;
+            bool is_sel = (idx == s_opt_picker_cursor);
+            bool is_cur = (idx == active_idx);
+
+            if (is_sel) {
+                DrawThemedHighlightRect(pixels, stride, frame_h,
+                                        dlg_x + 9, row_y - 1, dlg_w - 18, row_h - 1, &otc, true);
+                DrawSmallText(pixels, stride, frame_h, dlg_x + 13, row_y + text_y_off, ">", 0xFFFFFFFFu);
+            }
+
+            GetOptionPickerItemLabel(s_opt_picker_kind, idx, item_buf, sizeof(item_buf));
+            uint32_t text_col = is_sel ? 0xFFFFFFFFu : otc.subtext_col;
+            DrawSmallText(pixels, stride, frame_h, dlg_x + 22, row_y + text_y_off,
+                          item_buf, text_col);
+
+            if (is_cur) {
+                const char *cur_tag = "*";
+                int tag_w = MeasureSmallText(cur_tag);
+                DrawSmallText(pixels, stride, frame_h, dlg_x + dlg_w - 13 - tag_w, row_y + text_y_off,
+                              cur_tag, is_sel ? 0xFFFFFFFFu : otc.sel_text_col);
+            }
+        }
+
+        DrawSemiTransparentRect(pixels, stride, frame_h,
+                                dlg_x + 9, bot_div_y, dlg_w - 18, 1,
+                                otc.div_r, otc.div_g, otc.div_b, 190);
+
+        const char *foot = "A: Select  |  B: Cancel";
+        int fw = MeasureSmallText(foot);
+        DrawSmallText(pixels, stride, frame_h, dlg_x + (dlg_w - fw) / 2, foot_y,
+                      foot, otc.subtext_col);
+
+        s_draw_light_bg_text = false;
+        s_draw_full_font = prev_ff;
     }
 
     if (s_state_toast[0] && SDL_GetTicks64() < s_state_toast_until_ms) {

@@ -26,6 +26,19 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 >
 > If a previous configure failed before installing those packages, delete the stale `build/` folder inside your Evertopia/QuiverLauncher app directory (e.g. `rm -rf ~/.local/share/com.quiverlauncher.app/apps/SecretOfEvermore-Evertopia/build`) and click **Generate & rebuild...** again.
 
+### v1.3.4
+- **Interactive Centered Dialog Theme & Frame Picker (`Settings → Game → Dialog Box Theme`):**
+  - Clicking or pressing **A** on **Dialog Box Theme** now opens a centered, full-screen dimmed modal dialog box styled with your active ornate ROM border frame and live-previewing all 13 themes (`Omnitopia (Blue)` through `Original (SNES)`) as you navigate with D-Pad / Left Stick / Arrow keys / Mouse hover.
+  - Pressing **Left / Right** inside the Theme Picker cycles through all 11 in-game ornate dialog frames (`1/11`–`11/11`), updating `$7E:0B17` and uploading border tiles/palettes live just like the in-game Ring Menu's Window Prefs so your chosen frame persists naturally in saves and save states.
+  - Fixed load-state thumbnail overlay z-order so thumbnails stay cleanly underneath the dimmed backdrop and modal picker windows in both standard and HD UI modes.
+- **Unified Centered Option Picker for All Multi-Choice Settings:**
+  - Replaced inline cycling on all 3+ option settings across **Video** (*Widescreen Aspect Ratio*, *Display Aspect Mode*, *Window Scaling*, *VSync*, *CRT Emulation Preset*), **Audio** (*Soundtrack Pack* when 3+ packs exist, *Audio Sample Rate*, *Audio Buffer Size*), **CRT** (*Preset*, *Scanline Density*, *Scanline Opacity*, *Phosphor Shadow Mask*, *Luminance Boost*, *CRT Tube Vignette*), and **Bloom** (*Preset*, *Glow Intensity*, *Luminance Glow Cutoff*, *Blur Radius*, *Blending Mode*, *Color Tint*) with a centered modal picker styled with your active dialog theme and ornate frame, while keeping all 2-option settings as quick inline **A**-button toggles.
+- **UI Polish & Background Dimming:**
+  - Simplified **Status Bar HUD Position** values to **`Widescreen`** and **`Original`**.
+  - Added a smooth full-screen background dim behind the **Debug Menu** stack (fading in/out with the slide animation).
+  - Fixed the **Help** tab bottom border overlap in compact menu font by replacing the dashed text rule with a 1px themed divider and aligning the box cleanly above the footer separator.
+- **Desktop Platforms Updated (`v1.3.4`):** Rebuilt and published Linux x64 and Windows x64 Setup Packs.
+
 ### v1.3.3
 - Fixes
 
