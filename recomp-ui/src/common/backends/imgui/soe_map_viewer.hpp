@@ -5,6 +5,7 @@
 //   - Exit tiles / room transitions (Step-On & Door Opcode 0x22)
 //   - Dog sniffing targets (B-Triggers calling A3 39)
 //   - Gourds & treasure chests (B-Triggers calling A3 3A)
+//   - NPCs, monsters & bosses (spawned at their real-hardware spawn frame & 1:1 scale)
 //   - Optional 16x16 tile grid
 //
 // Overlays are drawn purely on screen via ImGui's ImDrawList and NEVER modify
@@ -66,6 +67,24 @@ struct MapGourd {
     std::string contents;
 };
 
+struct MapSpriteSpawn {
+    uint16_t entity_id = 0;
+    int x_px = 0;
+    int y_px = 0;
+    std::string name;
+};
+
+struct EntitySpriteGraphic {
+    bool decoded = false;
+    bool valid = false;
+    int w = 0;
+    int h = 0;
+    int off_x = 0;
+    int off_y = 0;
+    std::vector<uint8_t> rgba;
+    unsigned int gl_tex = 0;
+};
+
 struct MapMeta {
     bool valid = false;
     int map_id = -1;
@@ -74,6 +93,7 @@ struct MapMeta {
     std::vector<MapExit> exits;
     std::vector<MapSniffSpot> sniffs;
     std::vector<MapGourd> gourds;
+    std::vector<MapSpriteSpawn> sprites;
 };
 
 struct MapFileEntry {
@@ -103,8 +123,9 @@ struct ViewerState {
     LauncherTexture tex{};
     int loaded_idx = -1;
 
-    // Parsed ROM metadata (indexed 0..126)
+    // Parsed ROM metadata (indexed 0..126) & decoded spawn sprites (indexed by entity_id 0..255)
     MapMeta meta[127];
+    EntitySpriteGraphic entity_sprites[256];
     std::string parsed_rom_path;
     bool rom_parsed = false;
 
@@ -116,6 +137,7 @@ struct ViewerState {
     bool show_exits = true;
     bool show_sniffs = true;
     bool show_gourds = true;
+    bool show_sprites = true;
     bool show_grid = false;
 
     // Zoom & pan state
@@ -364,16 +386,393 @@ inline std::string get_item_name(uint16_t item_id) {
     return buf;
 }
 
-// Parse all 127 map headers, step-on triggers, B-triggers, exits, sniff targets, and gourds
-// directly from the Secret of Evermore HiROM (read-only).
+// ── ROM Sprite Decoding (4bpp 8x8/16x16 tiles, Animation VM, Metasprites) ────
+
+inline uint32_t snes_to_rom_off(uint32_t addr24, size_t rom_size) {
+    uint8_t bank = (uint8_t)((addr24 >> 16) & 0xFFu);
+    uint16_t off = (uint16_t)(addr24 & 0xFFFFu);
+    uint32_t res = 0xFFFFFFFFu;
+    if (bank >= 0xC0u) {
+        res = ((uint32_t)(bank - 0xC0u) << 16) | off;
+    } else if (bank >= 0x80u && off >= 0x8000u) {
+        res = ((uint32_t)(bank - 0x80u) << 16) | off;
+    } else if (bank < 0x40u && off >= 0x8000u) {
+        res = ((uint32_t)bank << 16) | off;
+    } else if (bank >= 0x40u && bank < 0x7Eu) {
+        res = ((uint32_t)(bank - 0x40u) << 16) | off;
+    }
+    return (res < rom_size) ? res : 0xFFFFFFFFu;
+}
+
+inline bool unpack_zero_word_rle_half(const uint8_t* rom, size_t rom_size,
+                                      uint32_t& pos, uint8_t* dst16) {
+    if (pos >= rom_size) return false;
+    uint8_t mask = rom[pos++];
+    for (int w = 0; w < 8; ++w) {
+        if (mask & (1u << w)) {
+            dst16[w * 2] = 0;
+            dst16[w * 2 + 1] = 0;
+        } else {
+            if (pos + 2u > rom_size) return false;
+            dst16[w * 2] = rom[pos];
+            dst16[w * 2 + 1] = rom[pos + 1];
+            pos += 2u;
+        }
+    }
+    return true;
+}
+
+inline bool unpack_sprite_tile(const uint8_t* rom, size_t rom_size,
+                               bool is_16x16, uint16_t entry_idx, uint8_t* dst) {
+    const uint32_t table_off = is_16x16 ? 0x2C0000u : 0x180000u;
+    const uint8_t bank_comp  = is_16x16 ? 0x59u : 0x51u;
+    const uint8_t bank_raw   = is_16x16 ? 0xD9u : 0xD1u;
+    const uint32_t tile_bytes = is_16x16 ? 128u : 32u;
+    const uint32_t p = table_off + (uint32_t)entry_idx * 3u;
+    if (p + 3u > rom_size) return false;
+
+    const uint16_t addr16 = (uint16_t)(rom[p] | (rom[p + 1] << 8));
+    const uint16_t w1     = (uint16_t)(rom[p + 1] | (rom[p + 2] << 8));
+    const bool is_comp    = (w1 & 0x8000u) != 0;
+    const uint8_t bank    = (uint8_t)(((w1 + ((uint16_t)(is_comp ? bank_comp : bank_raw) << 8)) >> 8) & 0xFFu);
+    const uint32_t off    = snes_to_rom_off(((uint32_t)bank << 16) | addr16, rom_size);
+    if (off == 0xFFFFFFFFu) return false;
+
+    if (!is_comp) {
+        if (off + tile_bytes > rom_size) return false;
+        std::memcpy(dst, rom + off, tile_bytes);
+        return true;
+    }
+
+    uint32_t pos = off;
+    const uint32_t halves = tile_bytes / 16u;
+    for (uint32_t h = 0; h < halves; ++h) {
+        if (!unpack_zero_word_rle_half(rom, rom_size, pos, dst + h * 16u)) return false;
+    }
+    return true;
+}
+
+inline void decode_4bpp_8x8(const uint8_t* data32, uint8_t out_px[8][8]) {
+    for (int y = 0; y < 8; ++y) {
+        const uint8_t b0 = data32[y * 2];
+        const uint8_t b1 = data32[y * 2 + 1];
+        const uint8_t b2 = data32[16 + y * 2];
+        const uint8_t b3 = data32[16 + y * 2 + 1];
+        for (int x = 0; x < 8; ++x) {
+            const int bit = 7 - x;
+            out_px[y][x] = (uint8_t)(
+                ((b0 >> bit) & 1u) |
+                (((b1 >> bit) & 1u) << 1) |
+                (((b2 >> bit) & 1u) << 2) |
+                (((b3 >> bit) & 1u) << 3));
+        }
+    }
+}
+
+inline void decode_sprite_palette(const uint8_t* rom, size_t rom_size,
+                                  uint16_t pal_ptr, uint8_t pal_rgba[16][4]) {
+    pal_rgba[0][0] = pal_rgba[0][1] = pal_rgba[0][2] = pal_rgba[0][3] = 0;
+    const uint32_t off = 0x100000u + (uint32_t)pal_ptr + 2u;
+    if (pal_ptr == 0 || off + 30u > rom_size) {
+        for (int i = 1; i < 16; ++i) {
+            uint8_t v = (uint8_t)(i * 17);
+            pal_rgba[i][0] = v; pal_rgba[i][1] = v; pal_rgba[i][2] = v; pal_rgba[i][3] = 255;
+        }
+        return;
+    }
+    for (int i = 0; i < 15; ++i) {
+        uint16_t c = (uint16_t)(rom[off + (uint32_t)i * 2u] | (rom[off + (uint32_t)i * 2u + 1u] << 8));
+        pal_rgba[i + 1][0] = (uint8_t)(((c & 0x1Fu) * 255u) / 31u);
+        pal_rgba[i + 1][1] = (uint8_t)((((c >> 5) & 0x1Fu) * 255u) / 31u);
+        pal_rgba[i + 1][2] = (uint8_t)((((c >> 10) & 0x1Fu) * 255u) / 31u);
+        pal_rgba[i + 1][3] = 255;
+    }
+}
+
+// Step the Secret of Evermore Animation VM ($90:80E2) for an entity's spawn animation
+// (real-hardware initial facing direction dir = 8, South) to retrieve its spawn frame metasprites.
+inline void step_spawn_animation(const uint8_t* rom, size_t rom_size,
+                                 uint16_t anim_id, uint32_t& out_primary, uint32_t& out_secondary) {
+    out_primary = 0xFFFFFFFFu;
+    out_secondary = 0xFFFFFFFFu;
+
+    const uint32_t dir_val = 8u; // Real hardware $8F:B0CA initializes entity+$22 = 0x0008 (South)
+    uint32_t aoff = 0x040000u + (uint32_t)anim_id;
+    if (aoff + 4u > rom_size) return;
+
+    const uint8_t b3 = rom[aoff + 3];
+    if (b3 & 0x80u) {
+        if (0x10816Bu + dir_val + 2u <= rom_size) {
+            uint16_t doff = (uint16_t)(rom[0x10816Bu + dir_val] | (rom[0x10816Bu + dir_val + 1u] << 8));
+            anim_id = (uint16_t)(anim_id + doff);
+        }
+    } else if (b3 & 0x40u) {
+        if (0x10815Bu + dir_val + 2u <= rom_size) {
+            uint16_t doff = (uint16_t)(rom[0x10815Bu + dir_val] | (rom[0x10815Bu + dir_val + 1u] << 8));
+            anim_id = (uint16_t)(anim_id + doff);
+        }
+    }
+
+    aoff = 0x040000u + (uint32_t)anim_id;
+    if (aoff + 3u > rom_size) return;
+    const uint16_t lo = (uint16_t)(rom[aoff] | (rom[aoff + 1] << 8));
+    const uint8_t bank = rom[aoff + 2];
+    uint32_t pc = snes_to_rom_off(((uint32_t)bank << 16) | lo, rom_size);
+    if (pc == 0xFFFFFFFFu) return;
+
+    auto arg_len = [](uint8_t op) -> int {
+        if (op >= 0x01u && op <= 0x1Eu) return 0;
+        if (op >= 0x22u && op <= 0x2Bu) return 2;
+        switch (op) {
+        case 0x00: case 0x21: case 0x2D: case 0x30:
+        case 0x41: case 0x43: case 0x44: case 0x46: case 0x48:
+        case 0x4E: case 0x4F: case 0x51: case 0x52: case 0x53:
+        case 0x54: case 0x55: case 0x58: case 0x5B: case 0x5C: case 0x5D:
+            return 0;
+        case 0x1F: case 0x20: case 0x2E: case 0x2F: case 0x37: case 0x38:
+        case 0x3F: case 0x40: case 0x42: case 0x59: case 0x5A:
+            return 1;
+        case 0x31: case 0x35: case 0x3B: case 0x45: case 0x47: case 0x49:
+        case 0x4A: case 0x4B: case 0x4D: case 0x56: case 0x57:
+            return 2;
+        case 0x2C: case 0x32: case 0x33: case 0x36: case 0x39: case 0x3A:
+        case 0x4C: case 0x5E: case 0x5F: case 0x61:
+            return 3;
+        case 0x3D: case 0x3E: case 0x50:
+            return 4;
+        case 0x34:
+            return 5;
+        case 0x3C:
+            return 6;
+        default:
+            return -1;
+        }
+    };
+
+    for (int step = 0; step < 64 && pc < rom_size; ++step) {
+        const uint8_t raw_op = rom[pc++];
+        const bool yield = (raw_op & 0x80u) != 0;
+        const uint8_t op = raw_op & 0x7Fu;
+
+        if (op >= 0x22u && op <= 0x2Bu) {
+            if (pc + 2u > rom_size) break;
+            uint16_t addr = (uint16_t)(rom[pc] | (rom[pc + 1] << 8));
+            pc += 2u;
+            uint8_t ms_bank = (uint8_t)((op + 0xA8u) & 0xFFu);
+            out_primary = snes_to_rom_off(((uint32_t)ms_bank << 16) | addr, rom_size);
+        } else if (op == 0x2Cu) {
+            if (pc + 3u > rom_size) break;
+            uint16_t addr = (uint16_t)(rom[pc] | (rom[pc + 1] << 8));
+            uint8_t ms_bank = rom[pc + 2];
+            pc += 3u;
+            out_secondary = snes_to_rom_off(((uint32_t)ms_bank << 16) | addr, rom_size);
+        } else if (op == 0x3Bu) {
+            if (pc + 2u > rom_size) break;
+            uint16_t addr = (uint16_t)(rom[pc] | (rom[pc + 1] << 8));
+            pc = snes_to_rom_off(((uint32_t)bank << 16) | addr, rom_size);
+            if (pc == 0xFFFFFFFFu) break;
+        } else if (op == 0x00u || op == 0x2Du) {
+            break;
+        } else {
+            int alen = arg_len(op);
+            if (alen < 0 || pc + (uint32_t)alen > rom_size) break;
+            pc += (uint32_t)alen;
+        }
+
+        if ((yield || (op >= 0x01u && op <= 0x20u)) &&
+            (out_primary != 0xFFFFFFFFu || out_secondary != 0xFFFFFFFFu)) {
+            break;
+        }
+    }
+}
+
+inline void decode_entity_sprite(const uint8_t* rom, size_t rom_size,
+                                 uint16_t eid, EntitySpriteGraphic& out) {
+    if (out.decoded) return;
+    out.decoded = true;
+    out.valid = false;
+    if (eid < 2u || eid >= 217u) return;
+
+    const uint32_t ent_tbl = 0x0EB55Au;
+    if (ent_tbl + (uint32_t)eid * 2u + 2u > rom_size) return;
+    const uint16_t ptr = (uint16_t)(rom[ent_tbl + (uint32_t)eid * 2u] |
+                                    (rom[ent_tbl + (uint32_t)eid * 2u + 1u] << 8));
+    if (ptr < 0xB70Cu) return;
+    const uint32_t def_off = 0x0E0000u + (uint32_t)ptr;
+    if (def_off + 0x4Au > rom_size) return;
+
+    const uint16_t pal0_ptr = (uint16_t)(rom[def_off + 0x09] | (rom[def_off + 0x0A] << 8));
+    const uint16_t pal1_ptr = (uint16_t)(rom[def_off + 0x0B] | (rom[def_off + 0x0C] << 8));
+    const uint16_t anim_id  = (uint16_t)(rom[def_off + 0x32] | (rom[def_off + 0x33] << 8));
+    if (anim_id == 0x3E7Eu || anim_id == 0x3E82u) return;
+
+    uint32_t primary_ms = 0xFFFFFFFFu, secondary_ms = 0xFFFFFFFFu;
+    step_spawn_animation(rom, rom_size, anim_id, primary_ms, secondary_ms);
+    if (primary_ms == 0xFFFFFFFFu && secondary_ms == 0xFFFFFFFFu) return;
+
+    struct OamPiece {
+        bool is16;
+        int dx, dy;
+        uint16_t tid;
+        bool hf, vf;
+        uint8_t pal_sel;
+    };
+    std::vector<OamPiece> pieces;
+    uint32_t ms_list[2] = { secondary_ms, primary_ms };
+    for (int mli = 0; mli < 2; ++mli) {
+        uint32_t ms_off = ms_list[mli];
+        if (ms_off == 0xFFFFFFFFu || ms_off + 2u > rom_size) continue;
+        uint8_t count = rom[ms_off];
+        uint8_t hdr_sz = rom[ms_off + 1];
+        if (count == 0 || count > 64 || (hdr_sz != 2 && hdr_sz != 6)) continue;
+        uint32_t pos = ms_off + hdr_sz;
+        for (uint8_t k = 0; k < count; ++k) {
+            if (pos + 5u > rom_size) break;
+            uint8_t attr = rom[pos];
+            int dx = (int)(int8_t)rom[pos + 1];
+            int dy = (int)(int8_t)rom[pos + 2];
+            uint16_t tid = (uint16_t)(rom[pos + 3] | (rom[pos + 4] << 8));
+            pos += 5u;
+            pieces.push_back(OamPiece{
+                (attr & 1u) != 0,
+                dx, dy, tid,
+                (attr & 0x40u) != 0,
+                (attr & 0x80u) != 0,
+                (uint8_t)((attr >> 1) & 7u)
+            });
+        }
+    }
+    if (pieces.empty()) return;
+
+    int min_x = pieces[0].dx, min_y = pieces[0].dy;
+    int max_x = pieces[0].dx + (pieces[0].is16 ? 16 : 8);
+    int max_y = pieces[0].dy + (pieces[0].is16 ? 16 : 8);
+    for (const auto& pc : pieces) {
+        int sz = pc.is16 ? 16 : 8;
+        if (pc.dx < min_x) min_x = pc.dx;
+        if (pc.dy < min_y) min_y = pc.dy;
+        if (pc.dx + sz > max_x) max_x = pc.dx + sz;
+        if (pc.dy + sz > max_y) max_y = pc.dy + sz;
+    }
+    const int w = max_x - min_x;
+    const int h = max_y - min_y;
+    if (w <= 0 || h <= 0 || w > 256 || h > 256) return;
+
+    uint8_t pal0[16][4], pal1[16][4];
+    decode_sprite_palette(rom, rom_size, pal0_ptr, pal0);
+    if (pal1_ptr != 0) {
+        decode_sprite_palette(rom, rom_size, pal1_ptr, pal1);
+    } else {
+        std::memcpy(pal1, pal0, sizeof(pal1));
+    }
+
+    out.w = w;
+    out.h = h;
+    out.off_x = min_x;
+    out.off_y = min_y;
+    out.rgba.assign((size_t)w * (size_t)h * 4u, 0);
+
+    // Draw in reverse OAM order so earlier OAM entries (higher SNES priority) appear on top
+    uint8_t tile_raw[128];
+    uint8_t q_px[4][8][8];
+    for (int pi = (int)pieces.size() - 1; pi >= 0; --pi) {
+        const auto& pc = pieces[pi];
+        if (!unpack_sprite_tile(rom, rom_size, pc.is16, pc.tid, tile_raw)) continue;
+        const uint8_t (*pal)[4] = (pc.pal_sel & 1u) ? pal1 : pal0;
+        if (!pc.is16) {
+            decode_4bpp_8x8(tile_raw, q_px[0]);
+            for (int y = 0; y < 8; ++y) {
+                int sy = pc.vf ? (7 - y) : y;
+                int oy = pc.dy - min_y + y;
+                for (int x = 0; x < 8; ++x) {
+                    int sx = pc.hf ? (7 - x) : x;
+                    uint8_t c = q_px[0][sy][sx];
+                    if (c == 0) continue;
+                    int ox = pc.dx - min_x + x;
+                    size_t idx = ((size_t)oy * (size_t)w + (size_t)ox) * 4u;
+                    out.rgba[idx + 0] = pal[c][0];
+                    out.rgba[idx + 1] = pal[c][1];
+                    out.rgba[idx + 2] = pal[c][2];
+                    out.rgba[idx + 3] = pal[c][3];
+                }
+            }
+        } else {
+            for (int q = 0; q < 4; ++q) {
+                decode_4bpp_8x8(tile_raw + q * 32, q_px[q]);
+            }
+            for (int y = 0; y < 16; ++y) {
+                int sy = pc.vf ? (15 - y) : y;
+                int oy = pc.dy - min_y + y;
+                for (int x = 0; x < 16; ++x) {
+                    int sx = pc.hf ? (15 - x) : x;
+                    int tq = (sy / 8) * 2 + (sx / 8);
+                    uint8_t c = q_px[tq][sy & 7][sx & 7];
+                    if (c == 0) continue;
+                    int ox = pc.dx - min_x + x;
+                    size_t idx = ((size_t)oy * (size_t)w + (size_t)ox) * 4u;
+                    out.rgba[idx + 0] = pal[c][0];
+                    out.rgba[idx + 1] = pal[c][1];
+                    out.rgba[idx + 2] = pal[c][2];
+                    out.rgba[idx + 3] = pal[c][3];
+                }
+            }
+        }
+    }
+    out.valid = true;
+}
+
+inline void free_all_sprite_textures() {
+    ViewerState& st = state();
+    bool made_current = false;
+    for (int i = 0; i < 256; ++i) {
+        if (st.entity_sprites[i].gl_tex != 0) {
+            if (!made_current && st.win && st.gl) {
+                SDL_GL_MakeCurrent(st.win, st.gl);
+                made_current = true;
+            }
+            GLuint tid = (GLuint)st.entity_sprites[i].gl_tex;
+            glDeleteTextures(1, &tid);
+            st.entity_sprites[i].gl_tex = 0;
+        }
+    }
+}
+
+inline GLuint ensure_entity_sprite_texture(EntitySpriteGraphic& g) {
+    if (!g.valid || g.w <= 0 || g.h <= 0 || g.rgba.empty()) return 0;
+    if (g.gl_tex != 0) return (GLuint)g.gl_tex;
+
+    GLuint tid = 0;
+    glGenTextures(1, &tid);
+    if (tid == 0) return 0;
+    glBindTexture(GL_TEXTURE_2D, tid);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g.w, g.h, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, g.rgba.data());
+    g.gl_tex = (unsigned int)tid;
+    return tid;
+}
+
+// Parse all 127 map headers, step-on triggers, B-triggers, exits, sniff targets, gourds,
+// and spawned NPC/monster/boss sprites directly from the Secret of Evermore HiROM (read-only).
 inline void parse_rom_maps(const char* rom_path) {
     ViewerState& st = state();
     std::string path_str = (rom_path && rom_path[0]) ? std::string(rom_path) : std::string("evermore.smc");
     if (st.rom_parsed && st.parsed_rom_path == path_str) return;
 
+    free_all_sprite_textures();
     for (int i = 0; i < 127; ++i) {
         st.meta[i] = MapMeta{};
         st.meta[i].map_id = i;
+    }
+    for (int i = 0; i < 256; ++i) {
+        st.entity_sprites[i] = EntitySpriteGraphic{};
     }
     st.parsed_rom_path = path_str;
     st.rom_parsed = true;
@@ -409,10 +808,7 @@ inline void parse_rom_maps(const char* rom_path) {
     if (base92 + 2u > rom_size) return;
     const uint32_t tbl_off = (uint32_t)rom[base92] | ((uint32_t)rom[base92 + 1] << 8);
 
-    auto get_script_off = [&](uint16_t sid) -> uint32_t {
-        uint32_t p = base92 + tbl_off + (uint32_t)sid;
-        if (p + 3u > rom_size) return 0;
-        uint32_t r = (uint32_t)rom[p] | ((uint32_t)rom[p + 1] << 8) | ((uint32_t)rom[p + 2] << 16);
+    auto get_rel_script_off = [&](uint32_t r) -> uint32_t {
         if (r >= 0x080000u) return 0;
         uint32_t bank = 0x92u + (r >> 15);
         uint32_t addr = 0x8000u | (r & 0x7FFFu);
@@ -420,8 +816,22 @@ inline void parse_rom_maps(const char* rom_path) {
         return (off < rom_size) ? off : 0;
     };
 
+    auto get_script_off = [&](uint16_t sid) -> uint32_t {
+        uint32_t p = base92 + tbl_off + (uint32_t)sid;
+        if (p + 3u > rom_size) return 0;
+        uint32_t r = (uint32_t)rom[p] | ((uint32_t)rom[p + 1] << 8) | ((uint32_t)rom[p + 2] << 16);
+        return get_rel_script_off(r);
+    };
+
+    auto get_map_enter_off = [&](int m) -> uint32_t {
+        uint32_t p = base92 + 0x1Bu + (uint32_t)m * 5u;
+        if (p + 3u > rom_size) return 0;
+        uint32_t r = (uint32_t)rom[p] | ((uint32_t)rom[p + 1] << 8) | ((uint32_t)rom[p + 2] << 16);
+        return get_rel_script_off(r);
+    };
+
     // First pass: find max script ID across all maps so we can build sorted script boundaries
-    uint16_t max_sid = 0x1680u;
+    uint16_t max_sid = 0x1674u;
     const uint32_t map_tbl = 0x1FFDE7u;
     for (int m = 0; m < 127; ++m) {
         uint32_t mp = map_tbl + (uint32_t)m * 4u;
@@ -448,24 +858,126 @@ inline void parse_rom_maps(const char* rom_path) {
     }
 
     std::vector<uint32_t> sorted_offs;
-    sorted_offs.reserve((max_sid / 3u) + 128u);
-    for (uint32_t sid = 0; sid <= (uint32_t)max_sid + 300u; sid += 3u) {
+    sorted_offs.reserve((max_sid / 3u) + 256u);
+    for (int m = 0; m < 127; ++m) {
+        uint32_t off = get_map_enter_off(m);
+        if (off >= base92) sorted_offs.push_back(off);
+    }
+    for (uint32_t sid = 0; sid <= (uint32_t)max_sid; sid += 3u) {
         uint32_t off = get_script_off((uint16_t)sid);
         if (off >= base92) sorted_offs.push_back(off);
     }
     std::sort(sorted_offs.begin(), sorted_offs.end());
     sorted_offs.erase(std::unique(sorted_offs.begin(), sorted_offs.end()), sorted_offs.end());
 
-    auto get_script_bounds = [&](uint16_t sid, uint32_t& out_start, uint32_t& out_len) -> bool {
-        uint32_t soff = get_script_off(sid);
-        if (soff == 0 || soff >= rom_size) return false;
+    auto get_off_bounds = [&](uint32_t soff, uint32_t max_len, uint32_t& out_start, uint32_t& out_len) -> bool {
+        if (soff < base92 || soff >= rom_size) return false;
         auto it = std::upper_bound(sorted_offs.begin(), sorted_offs.end(), soff);
-        uint32_t end = (it != sorted_offs.end()) ? *it : (soff + 160u);
-        if (end > soff + 160u) end = soff + 160u;
+        uint32_t end = (it != sorted_offs.end()) ? *it : (soff + max_len);
+        if (end > soff + max_len) end = soff + max_len;
         if (end > rom_size) end = (uint32_t)rom_size;
         out_start = soff;
         out_len = (end > soff) ? (end - soff) : 0u;
         return out_len > 0u;
+    };
+
+    auto get_script_bounds = [&](uint16_t sid, uint32_t& out_start, uint32_t& out_len) -> bool {
+        return get_off_bounds(get_script_off(sid), 160u, out_start, out_len);
+    };
+
+    // Entity name lookup from $8E:B55A -> $CE:entity_def (+0..2 = 24-bit name pointer)
+    auto get_entity_name = [&](uint16_t eid) -> std::string {
+        const uint32_t ent_tbl = 0x0EB55Au;
+        if (eid < 2u || eid >= 217u || ent_tbl + (uint32_t)eid * 2u + 2u > rom_size) return "";
+        uint16_t ptr = (uint16_t)(rom[ent_tbl + (uint32_t)eid * 2u] |
+                                  (rom[ent_tbl + (uint32_t)eid * 2u + 1u] << 8));
+        if (ptr < 0xB70Cu) return "";
+        uint32_t off = 0x0E0000u + (uint32_t)ptr;
+        if (off + 3u > rom_size) return "";
+        uint32_t np = (uint32_t)rom[off] | ((uint32_t)rom[off + 1] << 8) | ((uint32_t)rom[off + 2] << 16);
+        if (np < 0xC00000u || np >= 0xF00000u) return "";
+        uint32_t no = np - 0xC00000u;
+        std::string s;
+        for (uint32_t k = 0; k < 32u && no + k < rom_size; ++k) {
+            uint8_t c = rom[no + k];
+            if (c == 0) break;
+            if (c >= 32 && c < 127) s.push_back((char)c);
+        }
+        return s;
+    };
+
+    auto is_operand_ctx = [](const uint8_t* sb, uint32_t j) -> bool {
+        if (j >= 1u) {
+            uint8_t p1 = sb[j - 1];
+            if (p1 == 0x82u || p1 == 0x84u || p1 == 0xA3u || p1 == 0xA7u ||
+                p1 == 0x20u || p1 == 0x22u || p1 == 0x5Cu || p1 == 0x5Du) {
+                return true;
+            }
+        }
+        if (j >= 2u) {
+            uint8_t p2 = sb[j - 2];
+            if (p2 == 0x84u || p2 == 0x22u || p2 == 0x5Du) return true;
+        }
+        if (j >= 3u) {
+            uint8_t p3 = sb[j - 3];
+            if ((p3 == 0x0Cu || p3 == 0x14u || p3 == 0x18u || p3 == 0x19u) && sb[j - 1] <= 0x06u) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto scan_entity_spawns = [&](const uint8_t* sb, uint32_t slen, int map_w, int map_h,
+                                  std::vector<MapSpriteSpawn>& out_spawns) {
+        auto try_add = [&](uint16_t eid, int x8, int y8) {
+            if (eid < 2u || eid >= 217u) return;
+            if (x8 <= 0 || y8 <= 0 || x8 >= map_w * 2 || y8 >= map_h * 2) return;
+            decode_entity_sprite(rom, rom_size, eid, st.entity_sprites[eid]);
+            if (!st.entity_sprites[eid].valid) return;
+            int x_px = x8 * 8;
+            int y_px = y8 * 8;
+            for (const auto& ex : out_spawns) {
+                if (ex.entity_id == eid && ex.x_px == x_px && ex.y_px == y_px) return;
+            }
+            MapSpriteSpawn sp;
+            sp.entity_id = eid;
+            sp.x_px = x_px;
+            sp.y_px = y_px;
+            sp.name = get_entity_name(eid);
+            if (sp.name.empty()) {
+                char nb[24];
+                std::snprintf(nb, sizeof(nb), "Entity 0x%02X", (unsigned)eid);
+                sp.name = nb;
+            }
+            out_spawns.push_back(std::move(sp));
+        };
+
+        for (uint32_t j = 0; j < slen; ) {
+            const uint8_t op = sb[j];
+            if ((op == 0xBAu || op == 0xC2u) && j + 4u <= slen && !is_operand_ctx(sb, j)) {
+                uint16_t eid = sb[j + 1];
+                int x8 = (int)sb[j + 2];
+                int y8 = (int)sb[j + 3];
+                if (eid >= 2u && eid < 217u && x8 > 0 && y8 > 0 && x8 < map_w * 2 && y8 < map_h * 2) {
+                    try_add(eid, x8, y8);
+                    j += 4u;
+                    continue;
+                }
+            } else if (op == 0x3Cu && j + 7u <= slen && !is_operand_ctx(sb, j)) {
+                uint16_t id_x2 = (uint16_t)(sb[j + 1] | (sb[j + 2] << 8));
+                uint16_t flags = (uint16_t)(sb[j + 3] | (sb[j + 4] << 8));
+                int x8 = (int)sb[j + 5];
+                int y8 = (int)sb[j + 6];
+                if ((id_x2 & 1u) == 0 && (flags & 0x7F00u) == 0 &&
+                    id_x2 >= 4u && id_x2 < 434u &&
+                    x8 > 0 && y8 > 0 && x8 < map_w * 2 && y8 < map_h * 2) {
+                    try_add((uint16_t)(id_x2 >> 1), x8, y8);
+                    j += 7u;
+                    continue;
+                }
+            }
+            ++j;
+        }
     };
 
     auto scan_exits = [&](const uint8_t* sb, uint32_t slen, std::vector<ExitDest>& dests) {
@@ -623,6 +1135,28 @@ inline void parse_rom_maps(const char* rom_path) {
                     mm.exits.push_back(std::move(ex));
                 }
             }
+        }
+
+        // Map Enter Script ($92:801B + m*5) + Step-On Triggers -> NPC, Monster & Boss Spawns
+        {
+            uint32_t es = 0, elen = 0;
+            if (get_off_bounds(get_map_enter_off(m), 2048u, es, elen)) {
+                scan_entity_spawns(rom + es, elen, w, h, mm.sprites);
+            }
+            std::vector<uint16_t> seen_l1_sids;
+            for (uint32_t i = 0; i + 6u <= l1_len; i += 6u) {
+                uint16_t sid = (uint16_t)(rom[l1_off + i + 4] | (rom[l1_off + i + 5] << 8));
+                if (std::find(seen_l1_sids.begin(), seen_l1_sids.end(), sid) != seen_l1_sids.end()) continue;
+                seen_l1_sids.push_back(sid);
+                uint32_t ts = 0, tlen = 0;
+                if (get_off_bounds(get_script_off(sid), 512u, ts, tlen)) {
+                    scan_entity_spawns(rom + ts, tlen, w, h, mm.sprites);
+                }
+            }
+            std::stable_sort(mm.sprites.begin(), mm.sprites.end(),
+                             [](const MapSpriteSpawn& a, const MapSpriteSpawn& b) {
+                                 return a.y_px < b.y_px;
+                             });
         }
     }
 }
@@ -839,6 +1373,7 @@ inline void close_native_window(LauncherPlatform* p) {
     if (st.ctx) {
         ImGui::SetCurrentContext(st.ctx);
         launcher_texture_free(&st.tex);
+        free_all_sprite_textures();
         st.loaded_idx = -1;
         ImGui_ImplOpenGL3_Shutdown();
 #if defined(LNG_SDL3)
@@ -1282,8 +1817,39 @@ inline void draw_viewer_contents(LauncherModel* m, const LauncherTheme& th, floa
         std::vector<const MapExit*> hovered_exits;
         std::vector<const MapSniffSpot*> hovered_sniffs;
         std::vector<const MapGourd*> hovered_gourds;
+        std::vector<const MapSpriteSpawn*> hovered_sprites;
 
         if (meta) {
+            // 0. Spawned NPCs, Monsters & Bosses (real-hardware spawn frame, exact 1:1 map scale)
+            if (st.show_sprites && !meta->sprites.empty()) {
+                for (const auto& sp : meta->sprites) {
+                    if (sp.entity_id >= 256u) continue;
+                    EntitySpriteGraphic& g = st.entity_sprites[sp.entity_id];
+                    GLuint spr_tex = ensure_entity_sprite_texture(g);
+                    if (spr_tex == 0) continue;
+
+                    glBindTexture(GL_TEXTURE_2D, spr_tex);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, st.zoom >= 1.0f ? GL_NEAREST : GL_LINEAR);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+
+                    const float sx0 = img_x0 + (float)(sp.x_px + g.off_x) * st.zoom;
+                    const float sy0 = img_y0 + (float)(sp.y_px + g.off_y) * st.zoom;
+                    const float sx1 = sx0 + (float)g.w * st.zoom;
+                    const float sy1 = sy0 + (float)g.h * st.zoom;
+
+                    dl->AddImage((ImTextureID)(uintptr_t)spr_tex, ImVec2(sx0, sy0), ImVec2(sx1, sy1));
+
+                    const bool is_hov = cursor_on_map &&
+                                        mouse.x >= sx0 && mouse.x < sx1 &&
+                                        mouse.y >= sy0 && mouse.y < sy1;
+                    if (is_hov) {
+                        hovered_sprites.push_back(&sp);
+                        dl->AddRect(ImVec2(sx0 - 1.0f, sy0 - 1.0f), ImVec2(sx1 + 1.0f, sy1 + 1.0f),
+                                    IM_COL32(255, 165, 195, 235), 2.0f, 0, 1.5f);
+                    }
+                }
+            }
+
             // 1. Exit Tiles (Cyan-Blue transparent squares)
             if (st.show_exits) {
                 for (const auto& ex : meta->exits) {
@@ -1343,10 +1909,18 @@ inline void draw_viewer_contents(LauncherModel* m, const LauncherTheme& th, floa
             jump_target_map = hovered_exits[0]->dests[0].target_map;
         }
 
-        // Hover Popup Tooltip for Exits, Sniff Targets, and Gourds
-        if (!hovered_exits.empty() || !hovered_sniffs.empty() || !hovered_gourds.empty()) {
+        // Hover Popup Tooltip for Exits, Sniff Targets, Gourds, and Sprites
+        if (!hovered_exits.empty() || !hovered_sniffs.empty() || !hovered_gourds.empty() || !hovered_sprites.empty()) {
             ImGui::BeginTooltip();
             bool need_sep = false;
+
+            for (const MapSpriteSpawn* sp : hovered_sprites) {
+                if (need_sep) ImGui::Separator();
+                need_sep = true;
+                ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.72f, 1.0f), "NPC / Enemy / Boss");
+                ImGui::Text("%s  (ID 0x%02X)", sp->name.c_str(), (unsigned)sp->entity_id);
+                ImGui::TextDisabled("Spawn tile: (%.1f, %.1f)", sp->x_px / 16.0f, sp->y_px / 16.0f);
+            }
 
             for (const MapExit* ex : hovered_exits) {
                 if (need_sep) ImGui::Separator();
@@ -1492,9 +2066,10 @@ inline void draw_viewer_contents(LauncherModel* m, const LauncherTheme& th, floa
         }
     };
 
-    const int n_exits  = meta ? (int)meta->exits.size()  : 0;
-    const int n_sniffs = meta ? (int)meta->sniffs.size() : 0;
-    const int n_gourds = meta ? (int)meta->gourds.size() : 0;
+    const int n_exits   = meta ? (int)meta->exits.size()   : 0;
+    const int n_sniffs  = meta ? (int)meta->sniffs.size()  : 0;
+    const int n_gourds  = meta ? (int)meta->gourds.size()  : 0;
+    const int n_sprites = meta ? (int)meta->sprites.size() : 0;
 
     overlay_checkbox("Exit Tiles", &st.show_exits,
                      IM_COL32(40, 190, 255, 130), IM_COL32(85, 220, 255, 255), n_exits);
@@ -1502,6 +2077,8 @@ inline void draw_viewer_contents(LauncherModel* m, const LauncherTheme& th, floa
                      IM_COL32(255, 195, 35, 140), IM_COL32(255, 225, 85, 255), n_sniffs);
     overlay_checkbox("Gourds & Chests", &st.show_gourds,
                      IM_COL32(60, 220, 115, 135), IM_COL32(105, 250, 155, 255), n_gourds);
+    overlay_checkbox("NPCs & Enemies", &st.show_sprites,
+                     IM_COL32(255, 110, 145, 150), IM_COL32(255, 165, 195, 255), n_sprites);
     overlay_checkbox("Tile Grid (16x16)", &st.show_grid,
                      IM_COL32(255, 255, 255, 45), IM_COL32(255, 255, 255, 140), -1);
 
@@ -1549,7 +2126,7 @@ inline void draw_viewer_contents(LauncherModel* m, const LauncherTheme& th, floa
     const float footer_h = hint_h + close_h + ImGui::GetStyle().ItemSpacing.y * 3.0f + px_s(4.0f);
     const float list_h = std::max(px_s(48.0f), ImGui::GetContentRegionAvail().y - footer_h);
     ImGui::BeginChild("##map_items_summary", ImVec2(0.0f, list_h), ImGuiChildFlags_None);
-    if (meta && (!meta->exits.empty() || !meta->sniffs.empty() || !meta->gourds.empty())) {
+    if (meta && (!meta->exits.empty() || !meta->sniffs.empty() || !meta->gourds.empty() || !meta->sprites.empty())) {
         if (!meta->exits.empty()) {
             ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f), "Exits (%d)", (int)meta->exits.size());
             // Deduplicate destination maps in the quick-jump list
@@ -1593,11 +2170,30 @@ inline void draw_viewer_contents(LauncherModel* m, const LauncherTheme& th, floa
             for (const auto& g : meta->gourds) {
                 ImGui::BulletText("%s", g.contents.c_str());
             }
+            ImGui::Spacing();
+        }
+        if (!meta->sprites.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.58f, 0.72f, 1.0f), "NPCs & Enemies (%d)", (int)meta->sprites.size());
+            std::vector<std::pair<std::string, int>> grouped;
+            for (const auto& sp : meta->sprites) {
+                bool found = false;
+                for (auto& kv : grouped) {
+                    if (kv.first == sp.name) { kv.second++; found = true; break; }
+                }
+                if (!found) grouped.push_back({sp.name, 1});
+            }
+            for (const auto& kv : grouped) {
+                if (kv.second > 1) {
+                    ImGui::BulletText("%s x%d", kv.first.c_str(), kv.second);
+                } else {
+                    ImGui::BulletText("%s", kv.first.c_str());
+                }
+            }
         }
     } else if (entry.map_id < 0) {
         ImGui::TextDisabled("Mode 7 Windwalker Overworld map.");
     } else {
-        ImGui::TextDisabled("No exits, sniff targets, or gourds on this map.");
+        ImGui::TextDisabled("No exits, sniff targets, gourds, or sprites on this map.");
     }
     ImGui::EndChild();
 

@@ -26,6 +26,12 @@ A native PC static recompilation port of **Secret of Evermore** (SNES, USA), bui
 >
 > If a previous configure failed before installing those packages, delete the stale `build/` folder inside your Evertopia/QuiverLauncher app directory (e.g. `rm -rf ~/.local/share/com.quiverlauncher.app/apps/SecretOfEvermore-Evertopia/build`) and click **Generate & rebuild...** again.
 
+### v1.3.5
+- **NPC, Monster & Boss Spawn Sprites in the Map Viewer (`soe_map_viewer.hpp`):**
+  - The launcher **Map Viewer** now renders NPCs, monsters, and bosses directly on every map at their exact spawn coordinates and **1:1 map pixel scale**, pulled straight from the verified *Secret of Evermore* ROM without modifying any extracted map PNGs.
+  - Decodes each entity's real-hardware spawn animation frame (`$8E:B55A` -> `$CE:` entity definitions, `$90:` dual 15-color palettes, `$C4:` / `$90:80E2` Animation VM with real-hardware initial South facing, `$CC:`/`$CF:` primary + shadow metasprites, and 4bpp 8×8 `$D8:0000` / 16×16 `$EC:0000` tiles) across both map enter scripts (`$92:801B`) and trigger-spawned boss encounters.
+  - Added an **NPCs & Enemies** checkbox in **DISPLAY OVERLAYS** to toggle sprite visibility on/off, hover outlines and tooltips displaying each entity's ROM name, ID, and spawn tile, and a grouped **NPCs & Enemies** count summary in the sidebar.
+
 ### v1.3.4
 - **Interactive Centered Dialog Theme & Frame Picker (`Settings → Game → Dialog Box Theme`):**
   - Clicking or pressing **A** on **Dialog Box Theme** now opens a centered, full-screen dimmed modal dialog box styled with your active ornate ROM border frame and live-previewing all 13 themes (`Omnitopia (Blue)` through `Original (SNES)`) as you navigate with D-Pad / Left Stick / Arrow keys / Mouse hover.
